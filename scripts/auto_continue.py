@@ -141,17 +141,48 @@ def click_element(el):
 
 # ==================== 窗口与节点 ====================
 def get_window():
+    """
+    找到 ChatGPT 主窗口。
+
+    注意：ChatGPT 客户端会额外开一个辅助窗口，标题形如
+    「ChatGPT is using your computer. Esc to cancel」（Agent 接管电脑时出现）。
+    这个窗口里没有输入框，若误选它会导致「找不到输入框 / 发不出消息」。
+
+    因此：优先选标题**恰好等于**关键字的主窗口；找不到再退回包含匹配，
+    但排除掉带附加说明文字的辅助窗口。
+    """
     kws = [k.lower() for k in CONFIG["window_keywords"]]
+    exact = []
+    loose = []
     try:
         for w in Desktop(backend="uia").windows():
             try:
                 t = (w.window_text() or "")
             except Exception:
                 continue
-            if any(k in t.lower() for k in kws):
-                return w
+            tl = t.strip().lower()
+            if not tl:
+                continue
+            if any(tl == k for k in kws):
+                exact.append(w)
+            elif any(k in tl for k in kws):
+                loose.append(w)
     except Exception:
         pass
+
+    if exact:
+        return exact[0]
+    if loose:
+        # 排除 'ChatGPT is using your computer...' 这类辅助窗口
+        for w in loose:
+            try:
+                t = (w.window_text() or "").lower()
+            except Exception:
+                continue
+            if "using your computer" in t or "esc to cancel" in t:
+                continue
+            return w
+        return loose[0]
     return None
 
 
@@ -195,6 +226,38 @@ def is_placeholder(value, edit_name=""):
     if low in {p.lower() for p in PLACEHOLDER_TEXTS}:
         return True
     if edit_name and t.lower() == edit_name.strip().lower():
+        return True
+    return False
+
+
+# AI 生成的"技术回执"特征 —— 用于识别 ChatGPT 上一轮留在输入框里的草稿。
+# 这类内容不是用户在打字，可以安全清理掉。
+_AI_DRAFT_MARKERS = [
+    "SHA256", "sha256", "SHA-256",
+    "字节", "KB", "MB",
+    "CRC", "UTF-8",
+    "回执", "REC-",
+    "已投", "已生成", "已写入", "已落盘",
+    "解压", "校验通过", "全匹配", "全置位",
+    "zip", "tar.gz",
+    "条目",
+]
+
+
+def looks_like_ai_draft(text):
+    """
+    判断输入框内容是否像 AI 留下的草稿/回执（而非用户正在输入）。
+    命中多个特征才判定，避免误伤用户输入。
+    """
+    t = (text or "").strip()
+    if not t:
+        return False
+    # 用户输入通常较短；AI 回执往往较长且带技术特征
+    hits = sum(1 for m in _AI_DRAFT_MARKERS if m in t)
+    if hits >= 2:
+        return True
+    # 短文本也要有强特征才算（回执编号、SHA256 片段等）
+    if hits >= 1 and (len(t) >= 60 or "REC-" in t or "SHA256" in t):
         return True
     return False
 
@@ -525,14 +588,28 @@ def _send_core(win, st, edit):
         except Exception:
             pass
 
-    # 2) 输入框已有内容 → 用户正在打字，放弃本轮，绝不覆盖
+    # 2) 输入框已有内容 —— 先判断是「用户正在打字」还是「上一轮残留的 AI 草稿」
     try:
         cur = (edit.get_value() or "").strip()
     except Exception:
         cur = ""
     if cur:
-        log("  输入框已有内容(%r)，判定为用户正在操作，本轮放弃" % cur[:24])
-        return False
+        # 用户此刻在用键盘 → 一定是在打字，绝不覆盖
+        if user_using_keyboard():
+            log("  用户正在使用键盘且输入框有内容(%r)，本轮放弃（不抢焦点）" % cur[:24])
+            return False
+        # 内容像 AI 上一轮留下的回执草稿 → 属于残留，可以安全清掉
+        if looks_like_ai_draft(cur):
+            log("  输入框残留疑似上一轮的 AI 回执草稿(%r)，清空后继续" % cur[:24])
+            try:
+                edit.set_edit_text("")
+                time.sleep(0.5)
+            except Exception:
+                pass
+            cur = ""
+        else:
+            log("  输入框已有内容(%r)，判定为用户正在操作，本轮放弃" % cur[:24])
+            return False
 
     # 3) 用户正在用键盘 → 不抢焦点
     if user_using_keyboard():
@@ -665,6 +742,22 @@ def main():
             nodes = []
         st = analyze(nodes)
 
+        # --- 兜底：读不到输入框（可能抓到辅助窗口或界面正在切换），
+        #     重新挑一个主窗口再试 ---
+        if st["edit"] is None:
+            alt = get_window()
+            if alt is not None:
+                try:
+                    nodes = scan_nodes(alt)
+                    st2 = analyze(nodes)
+                    if st2["edit"] is not None:
+                        win = alt
+                        nodes = nodes
+                        st = st2
+                        log("重新定位到主窗口：%r" % (st["conv_title"] or "ChatGPT"))
+                except Exception:
+                    pass
+
         # --- 用户活跃检测：用户用电脑时完全不动作 ---
         if user_using_keyboard():
             if not user_busy_logged:
@@ -733,9 +826,14 @@ def main():
             continue
 
         if st["edit_value"]:
-            stable_count = 0
-            time.sleep(CONFIG["poll_interval"])
-            continue
+            # 输入框有内容：先判断是「用户在打字」还是「AI 残留草稿」
+            if user_using_keyboard() or not looks_like_ai_draft(st["edit_value"]):
+                stable_count = 0
+                time.sleep(CONFIG["poll_interval"])
+                continue
+            # 像 AI 草稿 → 允许进入发送流程，由发送逻辑负责清理
+            log("输入框残留疑似 AI 回执草稿(%r)，准备清理后继续"
+                % st["edit_value"][:24])
 
         stable_count += 1
         if stable_count < CONFIG["stable_samples"]:
