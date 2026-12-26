@@ -1,0 +1,240 @@
+# chatgpt-instant-continue
+
+> 让 ChatGPT 桌面客户端的「即时模式」长任务持续跑下去 —— 不用守着窗口敲「继续」。
+
+ChatGPT 桌面客户端的 **Instant（即时）模式** 在每轮回答结束后就停下，不会自动接下一轮。
+跑长任务（批量写脚本、连续调研、跑数据）时，常常在半夜卡在半路，需要人守着敲「继续」。
+
+这个 Skill 提供一个后台看护进程：
+
+- 锁定 ChatGPT 客户端的**指定会话**
+- 检测「这一轮是否真的结束了」
+- 判断「这一轮是否需要人类决策」
+- **只在不需要人类判断时**自动发送一条「继续」
+- 全程**不抢你的鼠标、不占用你的键盘**
+
+---
+
+## ⚠️ 先看这个：什么任务能用
+
+**只适用于「人类不需要判断和鉴别内容」的任务。**
+
+### ✅ 适合
+
+| 场景 | 为什么可以 |
+|---|---|
+| 批量跑数据、写脚本、改代码 | 路径确定，AI 自己能判断对错 |
+| 连续调研、检索、整理资料 | 只需要收集，不需要取舍 |
+| 按既定规格批量产出内容 | 标准已给定 |
+| 自动化测试、构建、跑批 | 成功失败机器能自己判定 |
+| 已有明确验收标准的执行链 | 每步产出会自检 |
+
+### ❌ 不适合（开了会跑偏，必须人工）
+
+| 场景 | 风险 |
+|---|---|
+| 需要你选方案、做取舍 | AI 会自己拍板，可能选错方向 |
+| 需要你审批、拍板、确认 | 会越过你的决策权 |
+| 涉及花钱、充值、采购 | 会产生真实费用 |
+| 需要账号密码、验证码、授权 | 拿不到凭据就空转或卡死 |
+| 内容需要你亲自判断质量好坏 | AI 会自我肯定，看着完成实则不对 |
+| 需要对外发布（发消息、发邮件、上线） | 会未经审核就发出去 |
+| 方向本身不清晰的任务 | 「继续」只会让它在错方向上跑得更远 |
+
+**原则：「不需要人类判断」= 每一步的成败 AI 自己能验证，且下一步做什么不需要你选。**
+
+做不到这一点就别用。宁可让它停在那一轮等你。
+
+---
+
+## 它怎么判断「该停了」
+
+每次回复结束后，脚本会读最后一条 ChatGPT 回复并判断：
+
+| 回复形态 | 动作 |
+|---|---|
+| 「已完成，数据校验通过。下一步继续接入」 | ✅ 继续 |
+| 「请问你希望用 A 还是 B？」 | 🛑 停 |
+| 「需要你确认是否发布」 | 🛑 停 |
+| 「请提供账号密码」 | 🛑 停 |
+| 「需要充值才能继续」 | 🛑 停 |
+| 「你确认后我再继续」 | 🛑 停 |
+| 「本轮不需要你确认，我继续推进」 | ✅ 继续（否定表述已排除） |
+
+其他保护：
+
+- 输入框里有字 → 不动（你在打字，绝不覆盖）
+- 你正在用键盘 → 静默等待（不抢焦点）
+- 会话被切走 → 自动切回
+- 达到轮数/时长上限 → 自动停
+
+---
+
+## 安装
+
+### 方式一：作为 WorkBuddy Skill（推荐）
+
+把整个 `chatgpt-instant-continue/` 目录放进：
+
+- **Windows**：`C:\Users\<你的用户名>\.workbuddy\skills\chatgpt-instant-continue\`
+- **macOS / Linux**：`~/.workbuddy/skills/chatgpt-instant-continue/`
+
+然后在 WorkBuddy 里说「用 chatgpt-instant-continue 盯着 XX 会话」即可。
+
+### 方式二：直接当脚本用
+
+```bash
+pip install pywinauto pyperclip
+python scripts/auto_continue.py --target "我的长任务"
+```
+
+---
+
+## 使用
+
+### 先干跑一次看看
+
+```bash
+python scripts/auto_continue.py --target "我的长任务" --dry-run
+```
+
+`--dry-run` 只检测不发送，会打印：
+- 锁定的会话标题
+- 当前状态（生成中 / 空闲）
+- 最后一条回复摘要
+- 是否判定为「需要人类决策」
+
+**确认判定正确后再正式启动。**
+
+### 正式跑
+
+前台跑（关掉窗口即停）：
+
+```bash
+python scripts/auto_continue.py --target "我的长任务" --max-turns 50
+```
+
+后台跑（Windows，开机自启 + 崩溃自动重启）：
+
+```powershell
+$pyw = "$env:LOCALAPPDATA\Programs\Python\Python313\pythonw.exe"
+$skill = "<skill目录>\scripts\run_watchdog.py"
+$action = New-ScheduledTaskAction -Execute $pyw -Argument "`"$skill`""
+$trigger = New-ScheduledTaskTrigger -AtLogOn
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
+    -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName "ChatGptAutoContinue" -Action $action -Trigger $trigger `
+    -Settings $settings -Description "ChatGPT 即时模式自动续推" -Force
+Start-ScheduledTask -TaskName "ChatGptAutoContinue"
+```
+
+目标会话用环境变量传给主管：
+
+```powershell
+[Environment]::SetEnvironmentVariable("CICC_TARGET", "我的长任务", "User")
+```
+
+### 停止
+
+```bash
+# 创建停止标记，脚本下次轮询时优雅退出
+type nul > "<skill目录>\scripts\STOP"
+
+# 或停止计划任务
+Stop-ScheduledTask -TaskName "ChatGptAutoContinue"
+```
+
+---
+
+## 命令参考
+
+```bash
+python scripts/auto_continue.py [选项]
+```
+
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `--target KEY` | 空（守当前会话） | 锁定会话标题关键字；被切走会自动切回 |
+| `--message MSG` | `继续` | 每轮发送的内容 |
+| `--max-turns N` | 0（不限） | 最大续推轮数 |
+| `--max-minutes N` | 0（不限） | 最大运行时长（分钟） |
+| `--poll-interval N` | 2 | 轮询间隔（秒） |
+| `--stable-samples N` | 3 | 判定「已完成」需要的连续采样次数 |
+| `--cooldown N` | 10 | 每次发送后的冷却（秒） |
+| `--settle N` | 3 | 判定完成后额外等待（秒） |
+| `--dry-run` | 关 | 只检测不发送 |
+| `--no-restore-mouse` | 关 | 不还原鼠标/剪贴板（调试用） |
+
+---
+
+## 不干扰你：几个踩过的坑
+
+这个 Skill 最重要的部分不是「发继续」，而是**发的时候不把你的电脑搞乱**。
+
+| 坑 | 现象 | 解决方案 |
+|---|---|---|
+| **Ctrl 粘滞** | `type_keys` 对中文走 Ctrl 组合路径，异常时 Ctrl 没释放 → 之后滚鼠标滚轮变成缩放网页、点啥都像按着 Ctrl | 完全不用 `type_keys`，改用「剪贴板 + Ctrl+V」，keydown/keyup 严格配对，且每次输入后在 `finally` 里强制释放所有修饰键 |
+| **鼠标被抢走** | 点击输入框时鼠标飞走，打断你正在做的事 | 点击前 `SetCursorPos` 瞬移到目标，操作后精确复位（实测偏差 0 像素） |
+| **剪贴板被占** | 你的剪贴板内容被顶掉 | 操作前保存原内容，操作后还原 |
+| **React 不响应** | UIA 直接设值、SendInput 注入 Unicode，发送按钮都不渲染 | **只有剪贴板粘贴**能让 React 正确响应 |
+| **抢焦点** | 你在打字时它插进来 | 检测到键盘活动就完全静默；输入框有内容时放弃本轮 |
+
+底层实现见 `scripts/win_input.py`，每个坑都写了注释说明原因。
+
+---
+
+## 原理速览
+
+判定「这一轮结束了」靠三个信号同时满足：
+
+1. 窗口内**不存在**名为「停止」的按钮（= 模型不在生成）
+2. 输入框为空（无残留、无占位符）
+3. 连续 N 次采样都满足以上（默认 3 次 ≈ 6 秒）
+
+最后一条回复的内容，通过对话区里 sr-only 的角色标记「ChatGPT 说：」定位提取。
+
+---
+
+## 已知限制
+
+1. **仅支持 ChatGPT 桌面客户端**（Electron 版），不支持网页版 —— 网页版没有「停止」按钮这个可靠信号
+2. **依赖中英文界面文案**（「停止」「发送」「询问 ChatGPT」「ChatGPT 说：」）—— 客户端改语言后需要同步改代码里的常量
+3. **会话标题需稳定** —— 客户端升级后 DOM 结构可能变化，届时需重新探查（见 `references/troubleshooting.md`）
+4. **不处理 ChatGPT 弹出的模态框**（登录墙、付费墙）—— 这些会阻断脚本，需要人工处理
+5. **仅支持 Windows** —— 依赖 Windows UI Automation
+
+---
+
+## 目录结构
+
+```
+chatgpt-instant-continue/
+├── SKILL.md                        # Skill 主文档（含完整适用性判断）
+├── README.md                       # 本文件
+├── LICENSE                         # MIT
+├── scripts/
+│   ├── auto_continue.py            # 主看护脚本（含判定逻辑）
+│   ├── run_watchdog.py             # 后台主管：守护主脚本，崩溃自动重启
+│   ├── win_input.py                # 安全输入层（键盘/鼠标/剪贴板还原）
+│   ├── 启动续推.bat                 # 前台启动（Windows）
+│   └── 停止续推.bat                 # 停止（Windows）
+└── references/
+    └── troubleshooting.md          # 故障排查与调参
+```
+
+日志写在 `scripts/logs/`。
+
+---
+
+## 依赖
+
+```bash
+pip install pywinauto pyperclip
+```
+
+---
+
+## License
+
+MIT

@@ -1,0 +1,5 @@
+scripts/logs/
+scripts/__pycache__/
+scripts/watchdog_stdout.log
+scripts/STOP
+*.pyc

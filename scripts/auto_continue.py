@@ -1,0 +1,821 @@
+# -*- coding: utf-8 -*-
+"""
+auto_continue.py —— ChatGPT 即时模式「自动续推」看护
+
+解决什么
+--------
+ChatGPT 客户端的「即时模式」在每轮回答结束后就停下，不会自动接下一轮，
+长任务因此无法连续推进。本脚本在检测到「本轮已结束」且「无需人类决策」时，
+自动向固定会话发送一条「继续」，让任务持续跑下去。
+
+何时停下（重要）
+----------------
+不是无脑发「继续」。以下任一情况出现即停止续推并记录原因：
+  * 最后一条回复在向人类提问 / 请求确认 / 请求选择
+  * 最后一条回复明确表示「等待人类指示 / 需要你回复」
+  * 输入框里已有内容（用户正在打字）
+  * 用户此刻正在使用键盘（不抢焦点）
+  * 会话被切换到非目标会话（连续多次判定后）
+  * 达到最大轮数 / 最大运行时长 / 手动停止
+
+用法
+----
+    python auto_continue.py --target "会话标题关键字" [选项]
+
+    --target KEY       锁定目标会话（标题包含该串即可）。被切走会自动切回
+    --message MSG      每轮发送的内容，默认「继续」
+    --max-turns N      最大续推轮数，0=不限
+    --max-minutes N    最大运行时长（分钟），0=不限
+    --poll-interval N  轮询间隔秒，默认 2
+    --stable-samples N 判定完成所需的连续采样次数，默认 3
+    --cooldown N       每次发送后的冷却秒，默认 10
+    --no-restore-mouse 不还原鼠标/剪贴板（调试用）
+    --dry-run          只检测不发送，打印将要发送的内容与判定结果
+"""
+
+import os
+import sys
+import time
+import datetime
+import argparse
+
+_BASE = os.path.dirname(os.path.abspath(__file__))
+if _BASE not in sys.path:
+    sys.path.insert(0, _BASE)
+
+import win_input as _wi
+from pywinauto import Desktop
+
+# 刻意不 import pywinauto.keyboard —— 它的 send_keys/type_keys 对中文会走
+# Ctrl 组合路径，异常时 Ctrl 未释放会让用户的滚轮变成缩放。
+# 所有键盘输入统一走 win_input.paste_text()（剪贴板 + Ctrl+V）。
+
+# ==================== 配置 ====================
+CONFIG = {
+    "window_keywords": ["ChatGPT"],
+    "message": "继续",
+    "target_conversation": "",
+    "poll_interval": 2.0,
+    "stable_samples": 3,
+    "cooldown_after_send": 10.0,
+    "settle_after_done": 3.0,
+    "max_turns": 0,
+    "max_minutes": 0.0,
+    "startup_delay": 3.0,
+    "log_dir": os.path.join(_BASE, "logs"),
+    "stop_file": os.path.join(_BASE, "STOP"),
+    "restore_mouse": True,
+    "type_retries": 4,
+    "keyboard_idle_grace": 4.0,
+    "off_target_debounce": 3,
+    "nav_retry_interval": 15.0,
+    "dry_run": False,
+}
+
+LOG_PATH = None
+
+
+def log(msg):
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = "[%s] %s" % (ts, msg)
+    print(line, flush=True)
+    if LOG_PATH:
+        try:
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+
+# ==================== 输入层封装 ====================
+def get_cursor_pos():
+    return _wi.get_cursor_pos()
+
+
+def set_cursor_pos(x, y):
+    _wi.set_cursor_pos(x, y)
+
+
+def get_foreground_window():
+    return _wi.get_foreground_window()
+
+
+def set_foreground_window(hwnd):
+    _wi.set_foreground_window(hwnd)
+
+
+def release_modifiers():
+    _wi.release_modifiers()
+
+
+def paste_text(text):
+    return _wi.paste_text(text)
+
+
+def user_using_keyboard():
+    try:
+        return _wi.user_using_keyboard(CONFIG["keyboard_idle_grace"])
+    except Exception:
+        return False
+
+
+def click_element(el):
+    """
+    点击元素且尽量不惊动用户鼠标：
+    先把指针瞬移到元素中心（SetCursorPos，不产生移动轨迹），
+    再执行真实点击；调用方负责最后复位。
+    """
+    try:
+        r = el.rectangle()
+        set_cursor_pos((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+        time.sleep(0.12)
+    except Exception:
+        pass
+    el.click_input()
+
+
+# ==================== 窗口与节点 ====================
+def get_window():
+    kws = [k.lower() for k in CONFIG["window_keywords"]]
+    try:
+        for w in Desktop(backend="uia").windows():
+            try:
+                t = (w.window_text() or "")
+            except Exception:
+                continue
+            if any(k in t.lower() for k in kws):
+                return w
+    except Exception:
+        pass
+    return None
+
+
+def scan_nodes(win, max_depth=40):
+    res = []
+
+    def walk(el, depth=0):
+        if depth > max_depth:
+            return
+        try:
+            i = el.element_info
+            res.append((i.control_type, (i.name or ""), (i.class_name or ""), el))
+        except Exception:
+            return
+        try:
+            ch = el.children()
+        except Exception:
+            return
+        for c in ch:
+            walk(c, depth + 1)
+    try:
+        walk(win)
+    except Exception:
+        pass
+    return res
+
+
+# ==================== 占位符 / 状态分析 ====================
+PLACEHOLDER_TEXTS = {
+    "发送消息", "询问 chatgpt", "ask chatgpt", "send a message",
+    "message chatgpt", "问点什么", "有什么可以帮你的吗", "给 chatgpt 发消息",
+    "chatgpt", "输入消息", "消息",
+}
+
+
+def is_placeholder(value, edit_name=""):
+    t = (value or "").strip()
+    if not t:
+        return True
+    low = t.lower()
+    if low in {p.lower() for p in PLACEHOLDER_TEXTS}:
+        return True
+    if edit_name and t.lower() == edit_name.strip().lower():
+        return True
+    return False
+
+
+def find_conv_title(nodes):
+    """
+    当前会话标题。
+    ChatGPT 桌面端（Electron）的网页根节点 aid='RootWebArea'，其 name 即会话标题，
+    例如 '我的长任务 - 2'。这是最可靠的来源。
+    """
+    for ct, name, _cls, _el in nodes:
+        if ct == "Document" and name.strip():
+            return name.strip()
+    return ""
+
+
+def analyze(nodes):
+    """采集窗口状态"""
+    has_stop = False
+    has_send = False
+    edit = None
+    edit_value = ""
+    edit_name = ""
+    for ct, name, _cls, el in nodes:
+        low = name.lower()
+        if ct == "Button":
+            if "停止" in name or "stop" in low:
+                has_stop = True
+            elif "发送" in name or "send" in low:
+                has_send = True
+        elif ct == "Edit" and edit is None:
+            edit = el
+            edit_name = name
+            try:
+                edit_value = el.get_value() or ""
+            except Exception:
+                edit_value = ""
+    if is_placeholder(edit_value, edit_name):
+        edit_value = ""
+    return {
+        "has_stop": has_stop,
+        "has_send": has_send,
+        "edit": edit,
+        "edit_name": edit_name,
+        "edit_value": edit_value,
+        "conv_title": find_conv_title(nodes),
+    }
+
+
+# ==================== 最后一条回复 ====================
+ROLE_USER = "你说："
+ROLE_ASSISTANT = "ChatGPT 说："
+
+
+def get_last_assistant_message(nodes):
+    """
+    取最后一条 ChatGPT 回复的文本内容。
+    依据对话区里 sr-only 的角色标记「ChatGPT 说：」定位。
+    返回 (文本, 是否找到) ；文本为空字符串表示没找到。
+    """
+    # 找对话容器
+    container = None
+    for ct, name, _cls, el in nodes:
+        if ct == "Group" and name == "对话":
+            container = el
+            break
+    if container is None:
+        return "", False
+    try:
+        kids = container.children()
+    except Exception:
+        return "", False
+
+    # 找出最后一个角色标记
+    last_role_idx = -1
+    last_role = None
+    for i, k in enumerate(kids):
+        try:
+            ki = k.element_info
+        except Exception:
+            continue
+        if ki.control_type == "Text" and (ki.name or "").strip() in (ROLE_USER, ROLE_ASSISTANT):
+            last_role_idx = i
+            last_role = (ki.name or "").strip()
+
+    if last_role_idx < 0 or last_role != ROLE_ASSISTANT:
+        return "", False
+
+    # 收集该标记之后、下一个角色标记之前的文本
+    texts = []
+    for j in range(last_role_idx + 1, len(kids)):
+        try:
+            kj = kids[j].element_info
+        except Exception:
+            continue
+        nm = (kj.name or "").strip()
+        if kj.control_type == "Text" and nm in (ROLE_USER, ROLE_ASSISTANT):
+            break
+        if kj.control_type == "Text" and nm:
+            try:
+                r = kids[j].rectangle()
+                top = r.top
+            except Exception:
+                top = 0
+            texts.append((top, nm))
+    texts.sort(key=lambda x: x[0])   # top 越大越靠下（视觉上更晚）
+    joined = "\n".join(t[1] for t in texts)
+    return joined, bool(joined)
+
+
+# ==================== 是否需要人类决策 ====================
+# 需要人判断的信号词（中英混排，覆盖常见问法）
+NEEDS_HUMAN_PATTERNS = [
+    # 直接提问 / 征询
+    "？", "?", "请问", "您看", "你看", "是否需要", "要不要", "可以吗",
+    "能否确认", "请确认", "需要你", "需要您", "由你决定", "由您决定",
+    "你决定", "您决定", "您选", "你选", "请选择", "请告知", "麻烦确认",
+    "which do you", "would you like", "please confirm", "let me know",
+    "do you want", "shall i", "your call", "any preference",
+    # 等待指示 / 阻塞
+    "等你", "等您", "等你回复", "等您回复", "等你确认", "等您确认",
+    "等待你的", "等待您的", "需要你回复", "需要您回复", "请回复", "请给指示",
+    "你回复后", "您回复后", "你确认后", "您确认后", "再继续",
+    "我先停", "先停在这里", "暂停在这里", "等你指示", "等您指示",
+    "waiting for your", "awaiting your", "await your", "reply to continue",
+    # 权限 / 风险 / 花钱（用精确短语，避免「不涉及付费」这类陈述误判）
+    "需要付费", "需要充值", "需要授权", "需要登录", "需要验证码",
+    "需要你提供", "需要您提供", "请提供账号", "请提供密码", "请提供验证码",
+    "无法继续", "需要购买", "请开通", "要付费的",
+    "payment required", "credential", "permission required",
+    # 需要人工验收
+    "请你验收", "请验收", "需要你验收", "请您确认", "等你验收",
+]
+
+
+# 否定/免责表述：出现这些说明这句是「声明不需要你」，不是「在等你」
+# 例如「本轮不需要你确认，我继续推进」「不用你决定，我按默认方案走」
+NEGATION_MARKERS = [
+    "不需要你", "不需要您", "无需你", "无需您", "不用你", "不用您",
+    "不必你", "不必您", "不需你", "不需您", "无需确认", "不用确认",
+    "不需要确认", "无需你确认", "不用你确认", "不需确认",
+    "不涉及", "不涉及付费", "不开收费", "无付费",
+]
+
+
+def needs_human_decision(text):
+    """
+    判断最后一条回复是否在等待人类判断/决策。
+    返回 (是否需要, 命中的原因说明)
+    """
+    if not text:
+        return False, ""
+    # 只看尾部，最后一条回复的收尾部分最能表达「在等你」
+    tail = text[-800:]
+    # 先剔除否定表述（它会包含「需要你」等子串）
+    scan = tail
+    for neg in NEGATION_MARKERS:
+        scan = scan.replace(neg, "")
+    for pat in NEEDS_HUMAN_PATTERNS:
+        if pat in scan:
+            return True, "命中信号词 %r" % pat
+    # 结尾是问号（含中英文）也算在征询
+    stripped = scan.rstrip()
+    if stripped.endswith("？") or stripped.endswith("?"):
+        return True, "回复以问号结尾"
+    return False, ""
+
+
+# ==================== 会话切换 ====================
+def find_sidebar_conv(nodes, keyword):
+    """在侧边栏找目标会话条目（按可点击性与干净度打分）"""
+    if not keyword:
+        return []
+    scored = []
+    for ct, name, _cls, el in nodes:
+        if ct not in ("ListItem", "Button", "Text", "Hyperlink", "DataItem"):
+            continue
+        n = name.strip()
+        if not n or keyword not in n:
+            continue
+        score = 0
+        if ct == "Button":
+            score += 100
+        elif ct == "ListItem":
+            score += 60
+        else:
+            score += 20
+        if n.startswith("置顶聊天"):
+            score -= 80          # 「置顶聊天XXX」是前缀变体，优先排除
+        if n == keyword:
+            score += 50
+        if n.startswith(keyword) and len(n) - len(keyword) <= 2:
+            score += 30
+        if len(n) > len(keyword) + 12:
+            score -= 30
+        scored.append((score, ct, n, el))
+    scored.sort(key=lambda x: -x[0])
+    return [(ct, n, el) for _s, ct, n, el in scored]
+
+
+def navigate_to_target(win, keyword, good_name=None):
+    """
+    切到目标会话。逐个尝试候选并验证标题真的变了，
+    避免点到「置顶/最近」里同名但不同名的条目。
+    返回有效条目名 或 False
+    """
+    try:
+        nodes = scan_nodes(win)
+    except Exception:
+        nodes = []
+    cands = find_sidebar_conv(nodes, keyword)
+    if not cands:
+        return False
+    if good_name:
+        cands.sort(key=lambda c: 0 if c[1] == good_name else 1)
+
+    saved_pos = saved_fg = None
+    if CONFIG["restore_mouse"]:
+        try:
+            saved_pos = get_cursor_pos()
+            saved_fg = get_foreground_window()
+        except Exception:
+            saved_pos = None
+
+    def restore():
+        try:
+            release_modifiers()
+        except Exception:
+            pass
+        if saved_pos is None:
+            return
+        try:
+            set_cursor_pos(saved_pos[0], saved_pos[1])
+            if saved_fg:
+                set_foreground_window(saved_fg)
+        except Exception:
+            pass
+
+    tried = set()
+    try:
+        for _ct, name, el in cands[:6]:
+            if name in tried:
+                continue
+            tried.add(name)
+            try:
+                click_element(el)
+            except Exception as e:
+                log("点击会话条目失败(%s): %s" % (name[:20], e))
+                continue
+            for _ in range(6):
+                time.sleep(0.8)
+                try:
+                    cur = analyze(scan_nodes(win)).get("conv_title", "")
+                except Exception:
+                    cur = ""
+                if cur and keyword in cur:
+                    return name
+            log("  点击 '%s' 后标题未变为目标，尝试下一个候选" % name[:24])
+    finally:
+        if CONFIG["restore_mouse"]:
+            time.sleep(0.2)
+            restore()
+    return False
+
+
+# ==================== 发送 ====================
+def send_message(win, st):
+    """
+    写入消息并发送。
+    零干扰：记录并还原鼠标、剪贴板、前台窗口；异常也强制释放修饰键。
+    """
+    edit = st["edit"]
+    if edit is None:
+        return False
+
+    saved_pos = saved_fg = saved_clip = None
+    if CONFIG["restore_mouse"]:
+        try:
+            saved_pos = get_cursor_pos()
+            saved_fg = get_foreground_window()
+            saved_clip = _wi.get_clipboard()
+        except Exception:
+            saved_pos = None
+
+    def restore():
+        try:
+            release_modifiers()
+        except Exception:
+            pass
+        if saved_pos is None:
+            return
+        try:
+            set_cursor_pos(saved_pos[0], saved_pos[1])
+            if saved_fg:
+                set_foreground_window(saved_fg)
+            if saved_clip is not None:
+                _wi.set_clipboard(saved_clip)
+        except Exception:
+            pass
+        try:
+            now = get_cursor_pos()
+            drift = (now[0] - saved_pos[0], now[1] - saved_pos[1])
+            stuck = _wi.modifiers_down()
+            if drift != (0, 0):
+                log("  [自检] 鼠标复位偏差 %s" % (drift,))
+            if stuck:
+                log("  [自检] !! 警告：修饰键仍按下 %s" % stuck)
+        except Exception:
+            pass
+
+    try:
+        return _send_core(win, st, edit)
+    finally:
+        if CONFIG["restore_mouse"]:
+            time.sleep(0.25)
+            restore()
+
+
+def _send_core(win, st, edit):
+    # 1) 真实点击聚焦（Chromium 内部输入框只有真实点击才拿到活动焦点）
+    try:
+        click_element(edit)
+        time.sleep(0.5)
+    except Exception:
+        try:
+            edit.set_focus()
+            time.sleep(0.4)
+        except Exception:
+            pass
+
+    # 2) 输入框已有内容 → 用户正在打字，放弃本轮，绝不覆盖
+    try:
+        cur = (edit.get_value() or "").strip()
+    except Exception:
+        cur = ""
+    if cur:
+        log("  输入框已有内容(%r)，判定为用户正在操作，本轮放弃" % cur[:24])
+        return False
+
+    # 3) 用户正在用键盘 → 不抢焦点
+    if user_using_keyboard():
+        log("  检测到用户正在使用键盘，本轮放弃（不抢焦点）")
+        return False
+
+    # 4) 剪贴板 + Ctrl+V 输入
+    ok = False
+    for attempt in range(CONFIG["type_retries"]):
+        try:
+            click_element(edit)
+            time.sleep(0.35)
+            paste_text(CONFIG["message"])
+            time.sleep(1.0)
+            now = (edit.get_value() or "").strip()
+            if now == CONFIG["message"].strip():
+                ok = True
+                break
+            log("  第%d次输入内容不符(%r)，清空重试" % (attempt + 1, now[:20]))
+            try:
+                edit.set_edit_text("")
+                time.sleep(0.4)
+            except Exception:
+                pass
+        except Exception as e:
+            log("  paste failed: %s" % e)
+            time.sleep(0.5)
+    if not ok:
+        log("!! 输入 %r 未能完整写入，放弃本轮" % CONFIG["message"])
+        try:
+            edit.set_edit_text("")
+        except Exception:
+            pass
+        return False
+
+    # 5) 点击发送
+    nodes = scan_nodes(win)
+    btn = None
+    for ct, name, _cls, el in nodes:
+        if ct == "Button" and ("发送" in name or "send" in name.lower()):
+            btn = el
+            break
+    if btn is None:
+        log("  找不到发送按钮，放弃")
+        return False
+    try:
+        click_element(btn)
+    except Exception:
+        try:
+            btn.invoke()
+        except Exception:
+            return False
+
+    # 6) 确认真的发出去了
+    time.sleep(1.2)
+    try:
+        if (edit.get_value() or "").strip() == CONFIG["message"].strip():
+            log("  发送后输入框仍有内容，可能未发出")
+            return False
+    except Exception:
+        pass
+    return True
+
+
+# ==================== 主循环 ====================
+def main():
+    global LOG_PATH
+    os.makedirs(CONFIG["log_dir"], exist_ok=True)
+    LOG_PATH = os.path.join(
+        CONFIG["log_dir"],
+        "auto_continue_%s.log" % datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
+
+    if os.path.exists(CONFIG["stop_file"]):
+        try:
+            os.remove(CONFIG["stop_file"])
+        except Exception:
+            pass
+
+    log("=" * 60)
+    log("ChatGPT 即时模式自动续推看护启动")
+    log("目标会话=%r 消息=%r"
+        % (CONFIG["target_conversation"] or "(当前会话)", CONFIG["message"]))
+    log("参数: poll=%ss stable=%d cooldown=%ss max_turns=%s max_min=%s dry_run=%s"
+        % (CONFIG["poll_interval"], CONFIG["stable_samples"],
+           CONFIG["cooldown_after_send"], CONFIG["max_turns"],
+           CONFIG["max_minutes"], CONFIG["dry_run"]))
+    log("日志: %s" % LOG_PATH)
+    log("=" * 60)
+
+    time.sleep(CONFIG["startup_delay"])
+
+    win = None
+    for _ in range(20):
+        win = get_window()
+        if win is not None:
+            break
+        time.sleep(1.5)
+    if win is None:
+        log("FATAL: 找不到 ChatGPT 窗口，请确认客户端已打开")
+        return 1
+
+    log("已锁定窗口")
+    start = time.time()
+    turns = 0
+    stable_count = 0
+    last_state = None
+    expected_title = None
+    title_votes = {}
+    good_item = None
+    off_target_streak = 0
+    user_busy_logged = False
+    last_reply = ""
+
+    while True:
+        if os.path.exists(CONFIG["stop_file"]):
+            log("检测到停止标记，退出。共发送 %d 轮。" % turns)
+            return 0
+        if CONFIG["max_turns"] and turns >= CONFIG["max_turns"]:
+            log("达到最大轮数 %d，退出。共发送 %d 轮。" % (CONFIG["max_turns"], turns))
+            return 0
+        if CONFIG["max_minutes"]:
+            el = (time.time() - start) / 60.0
+            if el >= CONFIG["max_minutes"]:
+                log("达到最大运行时长 %.1f 分钟，退出。共发送 %d 轮。" % (el, turns))
+                return 0
+
+        try:
+            nodes = scan_nodes(win)
+        except Exception:
+            nodes = []
+        st = analyze(nodes)
+
+        # --- 用户活跃检测：用户用电脑时完全不动作 ---
+        if user_using_keyboard():
+            if not user_busy_logged:
+                log("检测到用户正在使用键盘，看护进入静默等待（不抢焦点）")
+                user_busy_logged = True
+            stable_count = 0
+            time.sleep(CONFIG["poll_interval"])
+            continue
+        if user_busy_logged:
+            log("用户已空闲，恢复看护")
+            user_busy_logged = False
+
+        # --- 会话守卫 ---
+        title = st["conv_title"]
+        target = CONFIG["target_conversation"].strip()
+        if target:
+            if not title or target not in title:
+                off_target_streak += 1
+                if off_target_streak < CONFIG["off_target_debounce"]:
+                    time.sleep(CONFIG["poll_interval"])
+                    continue
+                log("当前会话=%r，不在目标 %r 上（持续 %d 次），尝试切回..."
+                    % (title, target, off_target_streak))
+                res = navigate_to_target(win, target, good_item)
+                if res:
+                    good_item = res
+                    off_target_streak = 0
+                    log("已切回目标会话（入口=%r）" % good_item)
+                    time.sleep(CONFIG["poll_interval"])
+                    continue
+                log("侧边栏未找到目标会话 %r，等待中..." % target)
+                time.sleep(CONFIG["nav_retry_interval"])
+                continue
+            off_target_streak = 0
+            if expected_title is None:
+                expected_title = title
+                log("已锁定目标会话: %r" % title)
+        else:
+            if title:
+                if expected_title is None:
+                    title_votes[title] = title_votes.get(title, 0) + 1
+                    if title_votes[title] >= 3:
+                        expected_title = title
+                        log("锁定当前会话: %r" % title)
+                    else:
+                        time.sleep(CONFIG["poll_interval"])
+                        continue
+                elif title != expected_title:
+                    log("会话已切换 (%r -> %r)，为避免误操作，退出。" % (expected_title, title))
+                    return 0
+            elif expected_title is None:
+                time.sleep(CONFIG["poll_interval"])
+                continue
+
+        # --- 状态判定 ---
+        busy = st["has_stop"]
+        state = "BUSY(生成中)" if busy else "IDLE(空闲)"
+        if state != last_state:
+            log("状态: %s | 发送按钮=%s | 输入框=%r"
+                % (state, st["has_send"], st["edit_value"][:40]))
+            last_state = state
+
+        if busy:
+            stable_count = 0
+            time.sleep(CONFIG["poll_interval"])
+            continue
+
+        if st["edit_value"]:
+            stable_count = 0
+            time.sleep(CONFIG["poll_interval"])
+            continue
+
+        stable_count += 1
+        if stable_count < CONFIG["stable_samples"]:
+            time.sleep(CONFIG["poll_interval"])
+            continue
+
+        time.sleep(CONFIG["settle_after_done"])
+
+        # --- 判断这一轮是否需要人类决策 ---
+        reply, found = get_last_assistant_message(nodes)
+        if found and reply != last_reply:
+            last_reply = reply
+        need, why = needs_human_decision(reply)
+        if need:
+            log("!! 最后一条回复在等待人类判断（%s），停止续推。" % why)
+            log("---- 最后一条回复摘要 ----")
+            for line in reply.strip().splitlines()[-12:]:
+                log("   " + line[:160])
+            log("------------------------")
+            return 0
+
+        if CONFIG["dry_run"]:
+            log("[dry-run] 本轮已完成，将发送 %r（回复摘要：%r）"
+                % (CONFIG["message"], reply.strip()[-80:] if reply else ""))
+            stable_count = 0
+            time.sleep(CONFIG["poll_interval"])
+            continue
+
+        log(">>> 检测到本轮已完成（第 %d 轮），发送 %r" % (turns + 1, CONFIG["message"]))
+        if send_message(win, st):
+            turns += 1
+            log("<<< 已发送，本轮累计 %d 次" % turns)
+        else:
+            log("!!! 发送失败，稍后重试")
+        stable_count = 0
+        time.sleep(CONFIG["cooldown_after_send"])
+
+
+def apply_cli():
+    p = argparse.ArgumentParser(description="ChatGPT 即时模式自动续推看护")
+    p.add_argument("--target", default=None, help="锁定目标会话标题关键字")
+    p.add_argument("--message", "-m", default=None, help="每轮发送的内容，默认「继续」")
+    p.add_argument("--poll-interval", type=float, default=None)
+    p.add_argument("--stable-samples", type=int, default=None)
+    p.add_argument("--cooldown", type=float, default=None)
+    p.add_argument("--settle", type=float, default=None)
+    p.add_argument("--max-turns", type=int, default=None)
+    p.add_argument("--max-minutes", type=float, default=None)
+    p.add_argument("--window", default=None, help="窗口标题关键字，默认 ChatGPT")
+    p.add_argument("--no-restore-mouse", action="store_true", help="不还原鼠标/剪贴板（调试用）")
+    p.add_argument("--dry-run", action="store_true", help="只检测不发送")
+    a = p.parse_args()
+
+    if a.target is not None:
+        CONFIG["target_conversation"] = a.target
+    if a.message is not None:
+        CONFIG["message"] = a.message
+    if a.poll_interval is not None:
+        CONFIG["poll_interval"] = a.poll_interval
+    if a.stable_samples is not None:
+        CONFIG["stable_samples"] = a.stable_samples
+    if a.cooldown is not None:
+        CONFIG["cooldown_after_send"] = a.cooldown
+    if a.settle is not None:
+        CONFIG["settle_after_done"] = a.settle
+    if a.max_turns is not None:
+        CONFIG["max_turns"] = a.max_turns
+    if a.max_minutes is not None:
+        CONFIG["max_minutes"] = a.max_minutes
+    if a.window is not None:
+        CONFIG["window_keywords"] = [a.window]
+    if a.no_restore_mouse:
+        CONFIG["restore_mouse"] = False
+    if a.dry_run:
+        CONFIG["dry_run"] = True
+
+
+if __name__ == "__main__":
+    try:
+        apply_cli()
+        sys.exit(main() or 0)
+    except KeyboardInterrupt:
+        log("用户中断，退出。")
+        sys.exit(0)
+    except Exception:
+        import traceback
+        log("异常退出:\n" + traceback.format_exc())
+        sys.exit(1)

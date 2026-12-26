@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装依赖
+        run: pip install pywinauto pyperclip
+
+      - name: 语法检查
+        run: |
+          python -c "import ast;[ast.parse(open(f,encoding='utf-8').read()) for f in ['scripts/auto_continue.py','scripts/win_input.py','scripts/run_watchdog.py']];print('syntax OK')"
+
+      - name: 判定逻辑自测
+        run: |
+          python -c "
+          import sys, os
+          sys.path.insert(0, 'scripts')
+          src = open('scripts/auto_continue.py', encoding='utf-8').read()
+          ns = {'__name__': 't', '__file__': os.path.abspath('scripts/auto_continue.py')}
+          exec(compile(src.replace('if __name__ == \"__main__\":', 'if False:'), 'a.py', 'exec'), ns)
+          f = ns['needs_human_decision']
+          cases = [
+              ('本轮完成，校验通过。', False),
+              ('已完成，下一步继续接入数据。', False),
+              ('本轮不需要你确认，我继续推进。', False),
+              ('请问你希望用 A 还是 B？', True),
+              ('需要你确认是否发布。', True),
+              ('请提供账号密码', True),
+              ('需要充值才能继续', True),
+              ('你确认后我再继续', True),
+          ]
+          bad = [t for t, e in cases if f(t)[0] != e]
+          assert not bad, '判定失败: %s' % bad
+          print('判定逻辑 %d 条用例全通过' % len(cases))
+          "
+
+      - name: 导入检查
+        run: python -c "import sys;sys.path.insert(0,'scripts');import win_input;print('win_input import OK')"
