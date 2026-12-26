@@ -70,6 +70,11 @@ CONFIG = {
     "off_target_debounce": 3,
     "nav_retry_interval": 15.0,
     "dry_run": False,
+    # 无条件续推：True = 只要本轮结束就发「继续」，不再判断「是否需要人类决策」。
+    # 仅在用户明确要求「不管什么就发继续」时开启。此时若 AI 在提问，它会自问自答
+    # 继续跑，结果是否可用需用户自行判断。
+    # 输入框保护仍然生效（用户在打字时不会被打断）。
+    "force_continue": False,
 }
 
 LOG_PATH = None
@@ -198,7 +203,7 @@ def find_conv_title(nodes):
     """
     当前会话标题。
     ChatGPT 桌面端（Electron）的网页根节点 aid='RootWebArea'，其 name 即会话标题，
-    例如 '我的长任务 - 2'。这是最可靠的来源。
+    例如 '【锦程帮】规划升学就业程序-2'。这是最可靠的来源。
     """
     for ct, name, _cls, _el in nodes:
         if ct == "Document" and name.strip():
@@ -321,7 +326,7 @@ NEEDS_HUMAN_PATTERNS = [
     "无法继续", "需要购买", "请开通", "要付费的",
     "payment required", "credential", "permission required",
     # 需要人工验收
-    "请你验收", "请验收", "需要你验收", "请您确认", "等你验收",
+    "请你验收", "请老板验收", "需要你验收", "请您确认", "等你验收",
 ]
 
 
@@ -744,13 +749,16 @@ def main():
         if found and reply != last_reply:
             last_reply = reply
         need, why = needs_human_decision(reply)
-        if need:
+        if need and not CONFIG["force_continue"]:
             log("!! 最后一条回复在等待人类判断（%s），停止续推。" % why)
             log("---- 最后一条回复摘要 ----")
             for line in reply.strip().splitlines()[-12:]:
                 log("   " + line[:160])
             log("------------------------")
             return 0
+        if need and CONFIG["force_continue"]:
+            # 无条件续推模式：明知它在提问也照样发，但留痕以便事后判断
+            log("[强制续推] 检测到回复像在提问（%s），按要求仍继续。" % why)
 
         if CONFIG["dry_run"]:
             log("[dry-run] 本轮已完成，将发送 %r（回复摘要：%r）"
@@ -782,6 +790,9 @@ def apply_cli():
     p.add_argument("--window", default=None, help="窗口标题关键字，默认 ChatGPT")
     p.add_argument("--no-restore-mouse", action="store_true", help="不还原鼠标/剪贴板（调试用）")
     p.add_argument("--dry-run", action="store_true", help="只检测不发送")
+    p.add_argument("--force", action="store_true",
+                   help="无条件续推：本轮结束就发「继续」，不判断是否需要人类决策。"
+                        "仅在用户明确要求「不管什么就发继续」时使用")
     a = p.parse_args()
 
     if a.target is not None:
@@ -806,6 +817,8 @@ def apply_cli():
         CONFIG["restore_mouse"] = False
     if a.dry_run:
         CONFIG["dry_run"] = True
+    if a.force:
+        CONFIG["force_continue"] = True
 
 
 if __name__ == "__main__":

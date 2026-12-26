@@ -32,6 +32,8 @@ TARGET = os.environ.get("CICC_TARGET", "")
 MESSAGE = os.environ.get("CICC_MESSAGE", "继续")
 MAX_TURNS = os.environ.get("CICC_MAX_TURNS", "0")
 MAX_MINUTES = os.environ.get("CICC_MAX_MINUTES", "0")
+# 无条件续推模式：设为 1 时，本轮结束就发「继续」，不判断是否需要人类决策
+FORCE = os.environ.get("CICC_FORCE", "0")
 
 
 def w(msg):
@@ -56,6 +58,8 @@ def main():
             "--cooldown", "10"]
     if TARGET:
         args += ["--target", TARGET]
+    if FORCE == "1":
+        args += ["--force"]
 
     restarts = 0
     while True:
