@@ -169,6 +169,31 @@ Windows 下有三个一键脚本，双击即可（会弹窗告诉你当前状态
 挂起 2 秒内生效（一个轮询周期）。保护是叠加的：主动挂起 → 你打字时静默避让
 → 输入框有内容就不动手 → 发送前再确认一次。
 
+### 图形控制面板
+
+不想敲命令的话，双击 `scripts/启动控制面板.bat`（Windows），或者：
+
+```bash
+python scripts/control_panel.py
+```
+
+面板会显示当前控制状态（绿=接管 / 橙=暂停 / 灰=停止）、任务状态、看护进程、
+已发送轮数和心跳，并提供三个按钮：**暂停控制 / 开始控制**、**启动看护**、**停止看护**。
+
+- 状态每 1.2 秒自动刷新，任务状态由后台线程读取，不卡界面
+- 点右上角 X 只是最小化到任务栏（不会退出），托盘图标也能唤回
+- 重复启动不会开多个窗口
+- 面板本身不依赖第三方库：界面用 tkinter，托盘用 Windows 原生 Shell_NotifyIcon
+
+也可以从命令行控制面板（适合手机远程）：
+
+```bash
+python scripts/control_panel.py --cmd pause    # 暂停
+python scripts/control_panel.py --cmd resume   # 恢复
+python scripts/control_panel.py --cmd toggle   # 切换
+python scripts/control_panel.py --cmd show     # 唤到前台
+```
+
 ---
 
 ## 命令参考
@@ -269,8 +294,10 @@ chatgpt-instant-continue/
 │   ├── run_watchdog.py             # 后台主管：守护主脚本，崩溃/卡死自动重启
 │   ├── win_input.py                # 安全输入层（键盘/鼠标/剪贴板还原）
 │   ├── mouse_control.py            # 鼠标/键盘控制开关（暂停/恢复/状态）
+│   ├── control_panel.py            # 图形控制面板（tkinter + 原生托盘）
 │   ├── 启动续推.bat                 # 前台启动（Windows）
 │   ├── 停止续推.bat                 # 停止（Windows）
+│   ├── 启动控制面板.bat              # 打开图形面板（Windows）
 │   ├── 暂停鼠标控制.bat              # 挂起自动操作（Windows）
 │   ├── 恢复鼠标控制.bat              # 恢复自动操作（Windows）
 │   └── 鼠标控制状态.bat              # 查看当前状态（Windows）

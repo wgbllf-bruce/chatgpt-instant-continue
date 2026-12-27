@@ -256,3 +256,57 @@ CRC / 回执编号等特征识别）。你自己打的字会被识别为用户�
 - 有 `[挂起] 目标会话=...` → 挂起中且仍在监控
 
 或者直接跑 `python scripts/mouse_control.py status`。
+
+---
+
+## 9. 图形控制面板的问题
+
+### 9.1 双击「控制面板.bat」没反应
+
+先确认用的是带 tkinter 的 Python：
+
+```bash
+"C:/Users/71095/AppData/Local/Programs/Python/Python313/python.exe" -c "import tkinter; print('ok')"
+```
+
+如果报 `No module named 'tkinter'`，说明这个 Python 没装 tkinter，换一个。
+面板的报错都写在 `scripts/logs/panel.log`。
+
+### 9.2 面板显示"控制面板没有在运行"
+
+`--cmd` 命令通道需要一个**正在运行的面板实例**。
+先双击桌面（或 scripts 目录）的 `控制面板.bat` 打开面板，再发命令。
+
+### 9.3 窗口底部被裁切 / 按钮点不到
+
+这是 DPI 缩放导致的：tkinter 的尺寸单位是**逻辑像素**，系统 120% 缩放时
+物理尺寸只有 0.83 倍，看截图容易误判。面板已内置自适应（`_fit_window`），
+若仍异常，勾选「窗口总在最前」再拖动窗口即可。
+
+### 9.4 托盘图标没出现
+
+托盘图标可能被 Windows 收进任务栏右侧的「^」折叠区。
+托盘功能不影响主功能（点 X 最小化到任务栏同样能唤回）。
+日志 `scripts/logs/panel.log` 里的 `Shell_NotifyIconW failed` 行会记录失败原因。
+
+### 9.5 托盘窗口创建失败（ERROR_ALREADY_EXISTS 183 / INVALID_PARAMETER 87）
+
+64 位下用 ctypes 调 Win32 有三个必踩的坑，本项目都已规避：
+
+| 坑 | 症状 | 正确做法 |
+|---|---|---|
+| 没设 `restype`/`argtypes` | HWND 被截断成 32 位，句柄失效 | 每个 API 都要声明 |
+| `ctypes.windll.user32` 与 `WinDLL(...)` 混用 | 参数声明挂在另一个对象上，完全不生效 | 全局只用一个对象 |
+| `RegisterClassW` 配 `WNDCLASSEX` 结构 | 直接返回 87 | 用 `RegisterClassExW` |
+| WndProc 里把 `lparam` 截断成 32 位 | `WM_NCCREATE` 的结构体指针被截，窗口创建失败 183 | 原样传递 64 位 lparam |
+| `LoadIconW` 传整数 | 参数类型错误 | 用 `ctypes.cast(c_void_p(id), LPCWSTR)` 做 MAKEINTRESOURCE |
+
+### 9.6 pythonw 启动的进程怎么排查报错
+
+`pythonw.exe` 没有控制台，异常会被静默吞掉。改成前台运行看真实报错：
+
+```bash
+"C:/Users/71095/AppData/Local/Programs/Python/Python313/python.exe" scripts/control_panel.py
+```
+
+面板自己也装了全局异常钩子，异常会落到 `scripts/logs/panel.log`。

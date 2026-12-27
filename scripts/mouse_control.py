@@ -112,6 +112,109 @@ def toggle():
     return resume() if is_paused() else pause()
 
 
+# ---------------- 看护进程启停 ----------------
+TASK_NAME = "ChatGptAutoContinue"
+
+
+def _ps(cmd, timeout=30):
+    """跑一条 PowerShell 命令，返回 (成功?, 输出)"""
+    try:
+        import subprocess
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+            capture_output=True, text=True, timeout=timeout)
+        out = (r.stdout or "") + (r.stderr or "")
+        return r.returncode == 0, out.strip()
+    except Exception as e:
+        return False, str(e)
+
+
+def stop_watchdog():
+    """
+    完全停止看护：停计划任务 + 写 STOP 标记。
+    与「挂起」的区别：挂起是进程还活着只是不动手，停止是进程真的退出。
+    """
+    # 1) 先停计划任务（会终止主管与 worker 整个进程树）
+    ok, out = _ps("Stop-ScheduledTask -TaskName '%s' -ErrorAction SilentlyContinue" % TASK_NAME)
+    # 2) 再写 STOP 标记，双保险（没有计划任务时靠它让 worker 优雅退出）
+    try:
+        with open(STOP_FILE, "w", encoding="utf-8") as f:
+            f.write(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    except Exception as e:
+        return "写 STOP 标记失败：%s" % e, True
+    # 3) 等一下让进程真的退干净
+    time.sleep(1.5)
+    alive, _ = worker_alive()
+    if alive:
+        return "已发出停止指令，看护正在退出中（心跳还没停，稍等一两秒）。", False
+    return "已完全停止：看护进程已退出，不会再动你的鼠标键盘。", False
+
+
+def start_watchdog():
+    """启动看护：优先用计划任务（带开机自启与崩溃重启），否则直接起主管进程"""
+    # 先清掉旧的 STOP 标记，否则 worker 一启动就退出
+    try:
+        if os.path.exists(STOP_FILE):
+            os.remove(STOP_FILE)
+    except Exception:
+        pass
+
+    # 情况 1：进程还活着，直接返回
+    alive, _ = worker_alive()
+    if alive:
+        return "看护本来就在运行，无需重复启动。", False
+
+    # 情况 2：计划任务存在 → 启动它
+    ok, out = _ps(
+        "if (Get-ScheduledTask -TaskName '%s' -ErrorAction SilentlyContinue) "
+        "{ Start-ScheduledTask -TaskName '%s'; exit 0 } else { exit 1 }"
+        % (TASK_NAME, TASK_NAME))
+    if ok:
+        time.sleep(2.5)
+        alive, _ = worker_alive()
+        if alive:
+            return "已启动看护（通过计划任务），现在可以点「开始接管」。", False
+        return "已触发计划任务，但看护还没起来，稍等几秒再看状态。", False
+
+    # 情况 3：没有计划任务 → 直接起主管进程
+    try:
+        import subprocess
+        py = sys.executable
+        if py.lower().endswith("pythonw.exe"):
+            pass
+        else:
+            py = os.path.join(os.path.dirname(py), "pythonw.exe")
+            if not os.path.exists(py):
+                py = sys.executable
+        subprocess.Popen([py, os.path.join(BASE, "run_watchdog.py")], cwd=BASE,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        time.sleep(3.0)
+        alive, _ = worker_alive()
+        if alive:
+            return "已启动看护（独立进程）。", False
+        return "看护进程已拉起，但心跳还没出现，请稍后刷新状态。", False
+    except Exception as e:
+        return "启动失败：%s" % e, True
+
+
+def sent_rounds():
+    """从主日志里读出已发送轮数"""
+    log_dir = os.path.join(BASE, "logs")
+    try:
+        files = [os.path.join(log_dir, f) for f in os.listdir(log_dir)
+                 if f.startswith("auto_continue_") and f.endswith(".log")]
+        if not files:
+            return None
+        newest = max(files, key=os.path.getmtime)
+        data = open(newest, "rb").read()
+        text = data.decode("utf-8", "replace")
+        import re
+        m = re.findall(r"本轮累计\s*(\d+)\s*次", text)
+        return int(m[-1]) if m else 0
+    except Exception:
+        return None
+
+
 # ---------------- 提示框 ----------------
 def show_msg(title, text, is_error=False):
     try:
