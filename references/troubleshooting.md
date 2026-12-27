@@ -101,6 +101,11 @@ _send_core (auto_continue.py:633)
 2. **兜底**：所有 UIA 调用都包在「独立线程 + 超时」里（`_uia_call`），单次卡顿只损失一轮，不杀死进程
 3. **自愈**：worker 每轮写心跳文件 `worker_heartbeat.txt`，主管发现心跳停更 120 秒就强杀重启
 
+> 第 3 层的超时基准取 `max(心跳文件 mtime, worker 启动时间)`。
+> 若 worker 还没写出第一个心跳就卡死（心跳文件尚不存在），
+> 基准会回退到启动时间——否则这种情况会被漏检。
+> 超时值可用环境变量 `CICC_HEARTBEAT_TIMEOUT` 覆盖（默认 120 秒）。
+
 **若你用的是旧版本**，手动恢复：
 ```powershell
 # 结束卡死的 worker 与主管

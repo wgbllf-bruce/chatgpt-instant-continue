@@ -24,7 +24,8 @@ STOP_FILE = os.path.join(BASE, "STOP")
 # 子进程心跳文件：worker 每轮循环写一次，主管据此判断它是否还活着
 HEARTBEAT = os.path.join(BASE, "worker_heartbeat.txt")
 # 心跳超过这个秒数没更新，就认为 worker 挂死，重启它
-HEARTBEAT_TIMEOUT = 120
+# 可用 CICC_HEARTBEAT_TIMEOUT 覆盖（测试时调小，生产保持 120）
+HEARTBEAT_TIMEOUT = int(os.environ.get("CICC_HEARTBEAT_TIMEOUT", "120"))
 
 PY = sys.executable
 PYW = os.path.join(os.path.dirname(PY), "pythonw.exe")
@@ -93,6 +94,7 @@ def main():
             #   - 进程自然退出 → 正常重启
             #   - 心跳超时     → 判定挂死，强杀后重启
             rc = None
+            launched_at = time.time()
             while True:
                 rc = p.poll()
                 if rc is not None:
@@ -107,10 +109,15 @@ def main():
                     rc = p.poll()
                     break
                 # 心跳检查
+                # 基准取「心跳文件 mtime」与「worker 启动时间」的较晚者。
+                # 若 worker 还没写出第一个心跳（启动即卡死），心跳文件不存在，
+                # 此时必须回退到启动时间，否则 age 永远算成 0，最危险的情况反而漏检。
                 try:
-                    age = time.time() - os.path.getmtime(HEARTBEAT)
+                    hb_mtime = os.path.getmtime(HEARTBEAT)
                 except Exception:
-                    age = 0
+                    hb_mtime = 0.0
+                base = max(hb_mtime, launched_at)
+                age = time.time() - base
                 if age > HEARTBEAT_TIMEOUT:
                     w("!! worker 心跳超时 %.0fs，判定挂死，强杀 pid=%s"
                       % (age, p.pid))
