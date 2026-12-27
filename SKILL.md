@@ -146,6 +146,44 @@ type nul > "<skill目录>\scripts\STOP"
 Stop-ScheduledTask -TaskName "ChatGptAutoContinue"
 ```
 
+### 第 5.5 步：随时暂停 / 恢复鼠标控制
+
+看护脚本会移动鼠标、点击输入框和发送按钮。当你需要用电脑时，可以**随时把它挂起**——
+它会立刻交还鼠标键盘，但继续盯着任务状态；恢复后无需重启任何东西。
+
+```bash
+python scripts/mouse_control.py pause    # 挂起：不碰鼠标键盘，只读监控
+python scripts/mouse_control.py resume   # 恢复：重新接管鼠标键盘
+python scripts/mouse_control.py toggle   # 切换
+python scripts/mouse_control.py status   # 查看当前状态
+```
+
+Windows 用户还有三个一键脚本（双击即可，会弹窗提示当前状态）：
+
+| 脚本 | 作用 |
+|---|---|
+| `暂停鼠标控制.bat` | 挂起自动操作，脚本不再碰你的鼠标键盘 |
+| `恢复鼠标控制.bat` | 恢复自动操作，看护重新接管 |
+| `鼠标控制状态.bat` | 只看状态，不做任何改动 |
+
+**三级控制模型**
+
+| 状态 | 标记文件 | 行为 |
+|---|---|---|
+| 完全接管 | 无 | 正常点击、输入、发送、必要时切会话 |
+| 挂起观察 | `scripts/PAUSE` 存在 | 只读监控状态，**绝不移动鼠标、绝不点击、绝不输入** |
+| 完全停止 | `scripts/STOP` 存在 | 看护进程退出，什么都不做 |
+
+挂起在 **2 秒内**生效（一个轮询周期）。判定完成后到真正点击之间还有一次二次确认，
+即使暂停指令恰好落在这个窗口里，那一轮也会放弃动手。
+
+**保护是叠加的**，从外到内共四层：
+
+1. `PAUSE` 标记 —— 你主动挂起
+2. 用户键盘活跃检测 —— 你正在打字时，看护静默等待，不抢焦点
+3. 输入框内容判定 —— 输入框里有内容且不像 AI 残留草稿，就不动手
+4. 发送前二次确认 —— 最后一道路闸
+
 ---
 
 ## 命令参考
@@ -231,7 +269,11 @@ chatgpt-instant-continue/
 ├── scripts/
 │   ├── auto_continue.py     # 主看护脚本（含判定逻辑）
 │   ├── run_watchdog.py      # 后台主管：守护主脚本，崩溃/卡死自动重启
-│   └── win_input.py         # 安全输入层（键盘/鼠标/剪贴板还原）
+│   ├── win_input.py         # 安全输入层（键盘/鼠标/剪贴板还原）
+│   ├── mouse_control.py     # 鼠标/键盘控制开关（暂停/恢复/状态）
+│   ├── 暂停鼠标控制.bat      # 一键挂起（Windows）
+│   ├── 恢复鼠标控制.bat      # 一键恢复（Windows）
+│   └── 鼠标控制状态.bat      # 一键查看状态（Windows）
 └── references/
     └── troubleshooting.md   # 故障排查与调参
 ```

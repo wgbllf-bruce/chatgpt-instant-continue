@@ -145,6 +145,30 @@ type nul > "<skill目录>\scripts\STOP"
 Stop-ScheduledTask -TaskName "ChatGptAutoContinue"
 ```
 
+### 随时暂停 / 恢复鼠标控制
+
+脚本会移动你的鼠标、点击输入框和发送按钮。需要用电脑时**随时挂起**：
+它立刻交还鼠标键盘，同时继续盯着任务状态；恢复时无需重启任何东西。
+
+```bash
+python scripts/mouse_control.py pause    # 挂起：不碰鼠标键盘，只读监控
+python scripts/mouse_control.py resume   # 恢复：重新接管鼠标键盘
+python scripts/mouse_control.py toggle   # 切换
+python scripts/mouse_control.py status   # 查看当前状态
+```
+
+Windows 下有三个一键脚本，双击即可（会弹窗告诉你当前状态）：
+`暂停鼠标控制.bat` / `恢复鼠标控制.bat` / `鼠标控制状态.bat`
+
+| 状态 | 行为 |
+|---|---|
+| 完全接管 | 正常点击、输入、发送、必要时切会话 |
+| 挂起观察 | 只读监控状态，**绝不移动鼠标、绝不点击、绝不输入** |
+| 完全停止 | 看护进程退出，什么都不做 |
+
+挂起 2 秒内生效（一个轮询周期）。保护是叠加的：主动挂起 → 你打字时静默避让
+→ 输入框有内容就不动手 → 发送前再确认一次。
+
 ---
 
 ## 命令参考
@@ -244,8 +268,12 @@ chatgpt-instant-continue/
 │   ├── auto_continue.py            # 主看护脚本（含判定逻辑）
 │   ├── run_watchdog.py             # 后台主管：守护主脚本，崩溃/卡死自动重启
 │   ├── win_input.py                # 安全输入层（键盘/鼠标/剪贴板还原）
+│   ├── mouse_control.py            # 鼠标/键盘控制开关（暂停/恢复/状态）
 │   ├── 启动续推.bat                 # 前台启动（Windows）
-│   └── 停止续推.bat                 # 停止（Windows）
+│   ├── 停止续推.bat                 # 停止（Windows）
+│   ├── 暂停鼠标控制.bat              # 挂起自动操作（Windows）
+│   ├── 恢复鼠标控制.bat              # 恢复自动操作（Windows）
+│   └── 鼠标控制状态.bat              # 查看当前状态（Windows）
 └── references/
     └── troubleshooting.md          # 故障排查与调参
 ```

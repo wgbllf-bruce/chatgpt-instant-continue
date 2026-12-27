@@ -65,6 +65,9 @@ CONFIG = {
     "startup_delay": 3.0,
     "log_dir": os.path.join(_BASE, "logs"),
     "stop_file": os.path.join(_BASE, "STOP"),
+    # 鼠标/键盘控制开关：文件存在 = 挂起（只读监控，绝不碰用户的鼠标键盘）
+    # 文件不存在 = 完全接管（正常点击/输入/发送）
+    "pause_file": os.path.join(_BASE, "PAUSE"),
     "restore_mouse": True,
     "type_retries": 4,
     "keyboard_idle_grace": 4.0,
@@ -827,12 +830,47 @@ def main():
     off_target_streak = 0
     user_busy_logged = False
     last_reply = ""
+    paused_state = None
+    paused_last_state = None
 
     while True:
         heartbeat()
         if os.path.exists(CONFIG["stop_file"]):
             log("检测到停止标记，退出。共发送 %d 轮。" % turns)
             return 0
+
+        # --- 鼠标/键盘控制开关（PAUSE 标记文件）---
+        # 存在 = 挂起：只读监控，绝不移动鼠标、绝不点击、绝不输入。
+        # 不存在 = 完全接管：正常推进任务。
+        paused = os.path.exists(CONFIG["pause_file"])
+        if paused != paused_state:
+            if paused_state is None:
+                # 首次检查：只在已经是挂起态时才记录，避免启动时误报「已恢复」
+                if paused:
+                    log(">> 启动时即为挂起状态（PAUSE 标记已就位）："
+                        "只读监控，不做任何点击与输入")
+            elif paused:
+                log(">> 已挂起鼠标/键盘自动控制（PAUSE 标记已就位）："
+                    "只读监控，不做任何点击与输入")
+            else:
+                log("<< 已恢复鼠标/键盘自动控制：看护重新接管")
+                stable_count = 0
+            paused_state = paused
+        if paused:
+            try:
+                pnodes = scan_nodes(win)
+                pst = analyze(pnodes)
+                p_state = "BUSY(生成中)" if pst["has_stop"] else "IDLE(空闲)"
+                if p_state != paused_last_state:
+                    log("[挂起] 目标会话=%r | 状态=%s | 输入框=%r"
+                        % (pst["conv_title"] or "?", p_state,
+                           pst["edit_value"][:30]))
+                    paused_last_state = p_state
+            except Exception:
+                pass
+            heartbeat()
+            time.sleep(CONFIG["poll_interval"])
+            continue
         if CONFIG["max_turns"] and turns >= CONFIG["max_turns"]:
             log("达到最大轮数 %d，退出。共发送 %d 轮。" % (CONFIG["max_turns"], turns))
             return 0
@@ -968,6 +1006,14 @@ def main():
         if CONFIG["dry_run"]:
             log("[dry-run] 本轮已完成，将发送 %r（回复摘要：%r）"
                 % (CONFIG["message"], reply.strip()[-80:] if reply else ""))
+            stable_count = 0
+            time.sleep(CONFIG["poll_interval"])
+            continue
+
+        # 发送前二次确认：缩小「点下暂停」与「实际点击」之间的竞态窗口。
+        # 即使暂停指令恰好落在判定与发送之间，这一轮也会放弃动手。
+        if os.path.exists(CONFIG["pause_file"]):
+            log("发送前检测到挂起标记，本轮放弃发送（鼠标键盘保持不动）")
             stable_count = 0
             time.sleep(CONFIG["poll_interval"])
             continue
