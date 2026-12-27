@@ -7,7 +7,8 @@ ChatGPT 自动控制 —— 图形面板
   - 一眼看到当前鼠标/键盘的控制状态
   - 点「开始控制 / 暂停控制」直接切
   - 点「启动看护 / 停止看护」管进程生死
-  - 最小化到系统托盘，随时从托盘调出来
+  - 点右上角 X 关闭面板（不影响后台看护），桌面「控制面板.bat」可随时再开
+  - 系统托盘图标 + 右键菜单，可随时唤出面板
 
 不依赖任何第三方库：界面用 tkinter，托盘用 Windows 原生 Shell_NotifyIcon。
 """
@@ -179,6 +180,12 @@ def setup_apis():
     user32.FindWindowW.restype = wintypes.HWND
     user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
     user32.PostMessageW.restype = wintypes.BOOL
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
     shell32 = ctypes.WinDLL("shell32", use_last_error=True)
     SHELL32 = shell32
     shell32.Shell_NotifyIconW.restype = wintypes.BOOL
@@ -403,7 +410,9 @@ class Panel(object):
         self.root.title("ChatGPT 自动控制")
         self.root.configure(bg=BG)
         self.root.resizable(False, False)
-        self.root.geometry("380x430")
+        # 强制最小尺寸，防止被系统/远程桌面压成一条标题栏（193x38 那类故障）
+        self.root.wm_minsize(420, 520)
+        self.root.geometry("440x620")
         self.cmd_queue = queue.Queue()
         self.tray = Tray(self.cmd_queue)
         self._build()
@@ -486,7 +495,7 @@ class Panel(object):
 
         # 底部
         self.var_top = tk.IntVar(value=0)
-        tk.Checkbutton(f, text="窗口总在最前（点右上角 X 只是最小化，不会退出）",
+        tk.Checkbutton(f, text="窗口总在最前（点 X 关闭面板，不影响看护）",
                        variable=self.var_top,
                        command=self._toggle_top, bg=BG, fg=INK2,
                        activebackground=BG, activeforeground=INK2,
@@ -497,7 +506,7 @@ class Panel(object):
         # 高度自适应：不同 DPI / 字体下内容高度不同，固定尺寸会裁掉底部按钮。
         # 注意 tkinter 用的是「逻辑像素」，系统 120% 缩放时物理尺寸只有 0.83 倍，
         # 所以这里必须留够余量，不能按截图上的物理高度去凑。
-        self.root.geometry("400x620")
+        self.root.geometry("440x620")
         self.root.after(300, self._fit_window)
 
     def _fit_window(self):
@@ -505,7 +514,7 @@ class Panel(object):
         try:
             self.root.update_idletasks()
             need_h = self.root.winfo_reqheight()
-            need_w = max(400, self.root.winfo_reqwidth())
+            need_w = max(440, self.root.winfo_reqwidth())
             cur_h = self.root.winfo_height()
             # 只在明显不够时加高，避免窗口忽大忽小
             target_h = max(need_h + 46, cur_h)
@@ -611,6 +620,25 @@ class Panel(object):
         # 目标
         tgt = os.environ.get("CICC_TARGET") or "（当前会话）"
         self.l_target.config(text="看护任务：" + tgt)
+
+        # 尺寸自愈：某些情况（DPI 切换 / 远程桌面 / 休眠唤醒）会把
+        # 窗口压成一条标题栏（实测 14x38），导致既看不到也点不到按钮。
+        # 关键：tkinter 的 winfo_width() 返回的是逻辑值（440x620），看不出
+        # 真实窗口已被压扁，必须用 Win32 GetWindowRect 读实际像素。
+        try:
+            u = setup_apis()
+            hwnd = self.root.winfo_id()
+            if not USER32.IsIconic(hwnd):  # 用户主动最小化时不打扰
+                r = wintypes.RECT()
+                USER32.GetWindowRect(hwnd, ctypes.byref(r))
+                w, h = r.right - r.left, r.bottom - r.top
+                if w < 300 or h < 420:
+                    log("窗口被压扁(Win32 %dx%d)，自动恢复" % (w, h))
+                    self.root.geometry("440x620")
+                    USER32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    self.root.lift()
+        except Exception:
+            pass
 
         self.root.after(1200, self._refresh)
 
@@ -719,19 +747,11 @@ class Panel(object):
 
     def on_close(self):
         """
-        点 X = 最小化，不是退出。
-        必须用 iconify（任务栏留图标，随时点回来），
-        不能用 withdraw（会从任务栏消失，老板就再也找不到面板了）。
+        点 X = 真正关闭面板进程（不影响后台看护任务）。
+        老板要能关掉面板；桌面「控制面板.bat」随时可再打开。
         """
-        try:
-            self.root.iconify()
-            self.tray.refresh()
-        except Exception:
-            try:
-                self.root.withdraw()
-            except Exception:
-                pass
-        self._flash("已最小化到任务栏，双击任务栏图标可再打开")
+        log("用户点 X 关闭面板")
+        self.quit()
 
     def quit(self):
         try:
