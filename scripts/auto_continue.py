@@ -38,6 +38,7 @@ import sys
 import time
 import datetime
 import argparse
+import threading
 
 _BASE = os.path.dirname(os.path.abspath(__file__))
 if _BASE not in sys.path:
@@ -78,6 +79,22 @@ CONFIG = {
 }
 
 LOG_PATH = None
+HEARTBEAT_PATH = None
+
+
+def heartbeat():
+    """
+    写心跳文件，供主管判断 worker 是否还活着。
+    每轮主循环写一次 —— 若某次 UIA 调用永久阻塞，心跳就会停更，
+    主管据此在超时后强杀并重启（避免静默死亡）。
+    """
+    if not HEARTBEAT_PATH:
+        return
+    try:
+        with open(HEARTBEAT_PATH, "w", encoding="utf-8") as f:
+            f.write(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    except Exception:
+        pass
 
 
 def log(msg):
@@ -117,6 +134,97 @@ def paste_text(text):
     return _wi.paste_text(text)
 
 
+# ==================== UIA 调用超时保护 ====================
+# pywinauto 的 UIA 后端在 Chromium/Electron 上偶发永久阻塞
+# （实测：ValuePattern.SetValue 会卡死在 uia_controls.py:462）。
+# 一旦阻塞，整个看护进程从此不再写日志，等于静默死亡。
+#
+# 这里把所有 UIA 调用放进「独立线程 + 超时」中：
+#   - 超时 → 放弃本次调用，记日志，继续下一轮（损失一轮，不损失整个进程）
+#   - 线程是 daemon，即使卡死也不会阻止主线程退出
+def _uia_call(fn, timeout=5.0, what=""):
+    """
+    执行一个 UIA 调用，最多等 timeout 秒。
+    返回 (ok, result)；超时或异常时 ok=False。
+    """
+    box = {}
+
+    def _runner():
+        try:
+            box["value"] = fn()
+        except Exception as e:
+            box["error"] = e
+
+    th = threading.Thread(target=_runner, daemon=True)
+    th.start()
+    th.join(timeout)
+    if th.is_alive():
+        log("  [超时] UIA 调用 %s 超过 %.0fs，放弃本次操作" % (what or "?", timeout))
+        return False, None
+    if "error" in box:
+        return False, None
+    return True, box.get("value")
+
+
+def uia_get_value(el, timeout=5.0):
+    ok, v = _uia_call(lambda: el.get_value(), timeout, "读取输入框")
+    if not ok:
+        return None
+    return v or ""
+
+
+def uia_set_edit_text(el, text, timeout=5.0):
+    """带超时的 set_edit_text（仍可能被 Chromium 卡住，故超时后放弃）"""
+    ok, _ = _uia_call(lambda: el.set_edit_text(text), timeout, "写入输入框")
+    return ok
+
+
+def uia_click(el, timeout=5.0):
+    ok, _ = _uia_call(lambda: el.click_input(), timeout, "点击元素")
+    return ok
+
+
+def uia_children(el, timeout=5.0):
+    ok, kids = _uia_call(lambda: el.children(), timeout, "遍历子节点")
+    if not ok:
+        return []
+    return kids or []
+
+
+def uia_rect(el, timeout=3.0):
+    ok, r = _uia_call(lambda: el.rectangle(), timeout, "读取元素位置")
+    if not ok:
+        return None
+    return r
+
+
+def clear_input(edit):
+    """
+    清空输入框。
+    走「点击聚焦 → Ctrl+A → Backspace」的原生键盘路径，
+    绝不使用 UIA 的 set_edit_text（Chromium 上会永久阻塞）。
+    """
+    try:
+        click_element(edit)
+        time.sleep(0.25)
+    except Exception:
+        pass
+    try:
+        _wi.clear_text()
+    except Exception as e:
+        log("  清空输入框异常: %s" % e)
+        return False
+    time.sleep(0.35)
+    # 校验是否真的清空了（读值超时会返回 None，此时不阻塞流程）
+    now = uia_get_value(edit, timeout=3.0)
+    if now is not None and now.strip():
+        # 键盘路径没清掉，退回 UIA 写入（带超时，不会挂死）
+        if not uia_set_edit_text(edit, "", timeout=3.0):
+            return False
+        time.sleep(0.3)
+    return True
+
+
 def user_using_keyboard():
     try:
         return _wi.user_using_keyboard(CONFIG["keyboard_idle_grace"])
@@ -131,12 +239,19 @@ def click_element(el):
     再执行真实点击；调用方负责最后复位。
     """
     try:
-        r = el.rectangle()
-        set_cursor_pos((r.left + r.right) // 2, (r.top + r.bottom) // 2)
-        time.sleep(0.12)
+        r = uia_rect(el)
+        if r is not None:
+            set_cursor_pos((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+            time.sleep(0.12)
     except Exception:
         pass
-    el.click_input()
+    if not uia_click(el):
+        try:
+            ok, _ = _uia_call(lambda: el.set_focus(), 3.0, "聚焦元素")
+            if ok:
+                time.sleep(0.2)
+        except Exception:
+            pass
 
 
 # ==================== 窗口与节点 ====================
@@ -155,9 +270,16 @@ def get_window():
     exact = []
     loose = []
     try:
-        for w in Desktop(backend="uia").windows():
+        ok, wins = _uia_call(lambda: list(Desktop(backend="uia").windows()),
+                              8.0, "枚举桌面窗口")
+        if not ok:
+            return None
+        for w in wins:
             try:
-                t = (w.window_text() or "")
+                ok2, t = _uia_call(lambda: w.window_text(), 3.0, "读取窗口标题")
+                if not ok2:
+                    continue
+                t = t or ""
             except Exception:
                 continue
             tl = t.strip().lower()
@@ -197,9 +319,8 @@ def scan_nodes(win, max_depth=40):
             res.append((i.control_type, (i.name or ""), (i.class_name or ""), el))
         except Exception:
             return
-        try:
-            ch = el.children()
-        except Exception:
+        ch = uia_children(el)
+        if not ch:
             return
         for c in ch:
             walk(c, depth + 1)
@@ -291,10 +412,8 @@ def analyze(nodes):
         elif ct == "Edit" and edit is None:
             edit = el
             edit_name = name
-            try:
-                edit_value = el.get_value() or ""
-            except Exception:
-                edit_value = ""
+            v = uia_get_value(el)
+            edit_value = v if v is not None else ""
     if is_placeholder(edit_value, edit_name):
         edit_value = ""
     return {
@@ -326,9 +445,8 @@ def get_last_assistant_message(nodes):
             break
     if container is None:
         return "", False
-    try:
-        kids = container.children()
-    except Exception:
+    kids = uia_children(container)
+    if not kids:
         return "", False
 
     # 找出最后一个角色标记
@@ -357,11 +475,8 @@ def get_last_assistant_message(nodes):
         if kj.control_type == "Text" and nm in (ROLE_USER, ROLE_ASSISTANT):
             break
         if kj.control_type == "Text" and nm:
-            try:
-                r = kids[j].rectangle()
-                top = r.top
-            except Exception:
-                top = 0
+            r = uia_rect(kids[j], timeout=3.0)
+            top = r.top if r is not None else 0
             texts.append((top, nm))
     texts.sort(key=lambda x: x[0])   # top 越大越靠下（视觉上更晚）
     joined = "\n".join(t[1] for t in texts)
@@ -582,17 +697,12 @@ def _send_core(win, st, edit):
         click_element(edit)
         time.sleep(0.5)
     except Exception:
-        try:
-            edit.set_focus()
+        ok, _ = _uia_call(lambda: edit.set_focus(), 3.0, "聚焦输入框")
+        if ok:
             time.sleep(0.4)
-        except Exception:
-            pass
 
     # 2) 输入框已有内容 —— 先判断是「用户正在打字」还是「上一轮残留的 AI 草稿」
-    try:
-        cur = (edit.get_value() or "").strip()
-    except Exception:
-        cur = ""
+    cur = (uia_get_value(edit) or "").strip()
     if cur:
         # 用户此刻在用键盘 → 一定是在打字，绝不覆盖
         if user_using_keyboard():
@@ -601,11 +711,9 @@ def _send_core(win, st, edit):
         # 内容像 AI 上一轮留下的回执草稿 → 属于残留，可以安全清掉
         if looks_like_ai_draft(cur):
             log("  输入框残留疑似上一轮的 AI 回执草稿(%r)，清空后继续" % cur[:24])
-            try:
-                edit.set_edit_text("")
-                time.sleep(0.5)
-            except Exception:
-                pass
+            if not clear_input(edit):
+                log("  清空输入框失败，本轮放弃")
+                return False
             cur = ""
         else:
             log("  输入框已有内容(%r)，判定为用户正在操作，本轮放弃" % cur[:24])
@@ -624,23 +732,21 @@ def _send_core(win, st, edit):
             time.sleep(0.35)
             paste_text(CONFIG["message"])
             time.sleep(1.0)
-            now = (edit.get_value() or "").strip()
+            now = (uia_get_value(edit) or "").strip()
             if now == CONFIG["message"].strip():
                 ok = True
                 break
             log("  第%d次输入内容不符(%r)，清空重试" % (attempt + 1, now[:20]))
-            try:
-                edit.set_edit_text("")
-                time.sleep(0.4)
-            except Exception:
-                pass
+            if not clear_input(edit):
+                log("  清空输入框失败，放弃本轮")
+                return False
         except Exception as e:
             log("  paste failed: %s" % e)
             time.sleep(0.5)
     if not ok:
         log("!! 输入 %r 未能完整写入，放弃本轮" % CONFIG["message"])
         try:
-            edit.set_edit_text("")
+            clear_input(edit)
         except Exception:
             pass
         return False
@@ -658,29 +764,28 @@ def _send_core(win, st, edit):
     try:
         click_element(btn)
     except Exception:
-        try:
-            btn.invoke()
-        except Exception:
+        ok, _ = _uia_call(lambda: btn.invoke(), 3.0, "调用发送按钮")
+        if not ok:
             return False
 
     # 6) 确认真的发出去了
     time.sleep(1.2)
-    try:
-        if (edit.get_value() or "").strip() == CONFIG["message"].strip():
-            log("  发送后输入框仍有内容，可能未发出")
-            return False
-    except Exception:
-        pass
+    after = uia_get_value(edit, timeout=3.0)
+    if after is not None and after.strip() == CONFIG["message"].strip():
+        log("  发送后输入框仍有内容，可能未发出")
+        return False
     return True
 
 
 # ==================== 主循环 ====================
 def main():
     global LOG_PATH
+    global HEARTBEAT_PATH
     os.makedirs(CONFIG["log_dir"], exist_ok=True)
     LOG_PATH = os.path.join(
         CONFIG["log_dir"],
         "auto_continue_%s.log" % datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
+    HEARTBEAT_PATH = os.path.join(_BASE, "worker_heartbeat.txt")
 
     if os.path.exists(CONFIG["stop_file"]):
         try:
@@ -724,6 +829,7 @@ def main():
     last_reply = ""
 
     while True:
+        heartbeat()
         if os.path.exists(CONFIG["stop_file"]):
             log("检测到停止标记，退出。共发送 %d 轮。" % turns)
             return 0
@@ -741,6 +847,7 @@ def main():
         except Exception:
             nodes = []
         st = analyze(nodes)
+        heartbeat()
 
         # --- 兜底：读不到输入框（可能抓到辅助窗口或界面正在切换），
         #     重新挑一个主窗口再试 ---

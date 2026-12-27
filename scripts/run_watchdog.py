@@ -21,6 +21,10 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(BASE, "auto_continue.py")
 LOG = os.path.join(BASE, "watchdog_stdout.log")
 STOP_FILE = os.path.join(BASE, "STOP")
+# 子进程心跳文件：worker 每轮循环写一次，主管据此判断它是否还活着
+HEARTBEAT = os.path.join(BASE, "worker_heartbeat.txt")
+# 心跳超过这个秒数没更新，就认为 worker 挂死，重启它
+HEARTBEAT_TIMEOUT = 120
 
 PY = sys.executable
 PYW = os.path.join(os.path.dirname(PY), "pythonw.exe")
@@ -70,6 +74,12 @@ def main():
             except Exception:
                 pass
             return
+        # 启动新 worker 前清掉旧心跳，避免误判
+        try:
+            if os.path.exists(HEARTBEAT):
+                os.remove(HEARTBEAT)
+        except Exception:
+            pass
         try:
             with open(LOG, "a", encoding="utf-8") as f:
                 f.write("\n=== worker launch %s (restart #%d) ===\n"
@@ -79,7 +89,43 @@ def main():
                                      cwd=BASE,
                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             w("看护子进程已启动 pid=%s" % p.pid)
-            rc = p.wait()
+            # 不用 p.wait() 阻塞等待，改为轮询：
+            #   - 进程自然退出 → 正常重启
+            #   - 心跳超时     → 判定挂死，强杀后重启
+            rc = None
+            while True:
+                rc = p.poll()
+                if rc is not None:
+                    break
+                if os.path.exists(STOP_FILE):
+                    w("检测到 STOP 文件，主动结束 worker pid=%s" % p.pid)
+                    try:
+                        p.terminate()
+                        p.wait(timeout=5)
+                    except Exception:
+                        pass
+                    rc = p.poll()
+                    break
+                # 心跳检查
+                try:
+                    age = time.time() - os.path.getmtime(HEARTBEAT)
+                except Exception:
+                    age = 0
+                if age > HEARTBEAT_TIMEOUT:
+                    w("!! worker 心跳超时 %.0fs，判定挂死，强杀 pid=%s"
+                      % (age, p.pid))
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+                    try:
+                        p.wait(timeout=5)
+                    except Exception:
+                        pass
+                    rc = p.poll()
+                    w("worker 已被强制终止")
+                    break
+                time.sleep(3)
             w("看护子进程退出，退出码=%s" % rc)
         except Exception as e:
             w("拉起失败: %s" % e)

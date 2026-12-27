@@ -40,6 +40,8 @@ INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
 VK_CONTROL = 0x11
 VK_V = 0x56
+VK_A = 0x41
+VK_BACK = 0x08
 VK_SHIFT = 0x10
 VK_MENU = 0x12
 
@@ -198,6 +200,38 @@ def get_clipboard():
         return v if isinstance(v, str) else None
     except Exception:
         return None
+
+
+def clear_text():
+    """
+    清空当前聚焦的输入框：Ctrl+A 全选 → Backspace 删除。
+
+    为什么不用 UIA 的 set_edit_text("")：
+      pywinauto 的 UIA 后端在 Chromium/Electron 输入框上执行
+      ValuePattern.SetValue 会**永久阻塞**（实测 py-spy 抓栈卡在
+      pywinauto\\controls\\uia_controls.py:462 的 set_edit_text），
+      会把整个看护进程挂死、连日志都写不出来。
+      键盘路径走的是浏览器原生事件，既不会挂死，
+      也能让 React 正常收到 input 事件（发送按钮会随之刷新）。
+
+    Ctrl 的 keydown/keyup 严格配对，finally 中强制释放修饰键，不会粘滞。
+    """
+    try:
+        _send_key(VK_CONTROL)          # ctrl down
+        time.sleep(0.05)
+        _send_key(VK_A)                 # a down
+        time.sleep(0.05)
+        _send_key(VK_A, up=True)        # a up
+        time.sleep(0.05)
+        _send_key(VK_CONTROL, up=True)  # ctrl up
+        time.sleep(0.12)
+        _send_key(VK_BACK)              # backspace down
+        time.sleep(0.05)
+        _send_key(VK_BACK, up=True)     # backspace up
+        time.sleep(0.15)
+    finally:
+        release_modifiers()
+    return True
 
 
 # ==================== 输入 ====================

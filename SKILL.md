@@ -230,7 +230,7 @@ chatgpt-instant-continue/
 ├── SKILL.md
 ├── scripts/
 │   ├── auto_continue.py     # 主看护脚本（含判定逻辑）
-│   ├── run_watchdog.py      # 后台主管：守护主脚本，崩溃自动重启
+│   ├── run_watchdog.py      # 后台主管：守护主脚本，崩溃/卡死自动重启
 │   └── win_input.py         # 安全输入层（键盘/鼠标/剪贴板还原）
 └── references/
     └── troubleshooting.md   # 故障排查与调参
@@ -239,6 +239,10 @@ chatgpt-instant-continue/
 日志写在 `scripts/logs/`：
 - `auto_continue_<时间戳>.log` —— 主日志
 - `watchdog_stdout.log` —— 主管日志（含重启记录）
+
+另有 `scripts/worker_heartbeat.txt` —— **存活心跳**，每轮循环刷新一次。
+日志长时间不增长时，先看这个文件的时间：它停了就是看护卡死了，
+主管会在 120 秒后自动强杀重启（详见 `references/troubleshooting.md` 第 7.1 节）。
 
 ---
 

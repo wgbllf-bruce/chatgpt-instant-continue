@@ -11,6 +11,11 @@
 | 判定正确 | 主日志 `状态: IDLE(空闲)` / `BUSY(生成中)` | 交替出现 |
 | 没抢鼠标 | 主日志 `[自检] 鼠标复位偏差` | 不出现该行 |
 | 没粘按键 | 主日志 `[自检] !! 警告：修饰键仍按下` | 不出现该行 |
+| **没卡死** | `worker_heartbeat.txt` 的内容时间 | **每 10 秒内更新**（这是判断看护是否还活着的关键信号） |
+
+> ⚠️ **最重要的一条**：如果日志**长时间不再增长**（超过 2 分钟），而 `worker_heartbeat.txt` 也停止更新，
+> 说明看护进程已挂死。主管会在 120 秒后自动强杀并重启它；
+> 若主管也没反应，手动按下面「看护进程莫名消失 / 卡死」处理。
 
 ---
 
@@ -72,6 +77,38 @@ dry-run 会打出最后一条回复摘要和判定结果，用来区分是「判
 
 - 从交互式终端直接启动的，父进程退出时会被连带杀掉 → 用计划任务启动
 - 计划任务方式：主管 `run_watchdog.py` 会自动把子进程拉起，看 `watchdog_stdout.log` 的 `重启次数`
+
+### 7.1 看护进程还在，但日志长时间不再增长（卡死）
+
+**症状**：进程列表里 `auto_continue.py` 还在，日志却停在某一行不动，任务实际已经不再推进。
+
+**根因（已修复，v1.1）**：pywinauto 的 UIA 后端在 Chromium/Electron 输入框上执行
+`ValuePattern.SetValue`（即 `set_edit_text`）**会永久阻塞**，整个看护进程从此静默死亡。
+
+**定位方法（py-spy 抓堆栈，一击定位）**：
+```bash
+pip install py-spy
+py-spy dump --pid <看护进程PID> --nonblocking
+```
+卡死时会看到类似：
+```
+EditWrapper.set_edit_text (pywinauto\controls\uia_controls.py:462)
+_send_core (auto_continue.py:633)
+```
+
+**v1.1 的三层修复**：
+1. **根治**：清空输入框改走原生键盘路径（`Ctrl+A` → `Backspace`），不再调用 `set_edit_text`
+2. **兜底**：所有 UIA 调用都包在「独立线程 + 超时」里（`_uia_call`），单次卡顿只损失一轮，不杀死进程
+3. **自愈**：worker 每轮写心跳文件 `worker_heartbeat.txt`，主管发现心跳停更 120 秒就强杀重启
+
+**若你用的是旧版本**，手动恢复：
+```powershell
+# 结束卡死的 worker 与主管
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*auto_continue*" } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+# 重启计划任务
+Restart-ScheduledTask -TaskName "ChatGptAutoContinue"
+```
 
 ### 8. 会话切走后切不回来
 

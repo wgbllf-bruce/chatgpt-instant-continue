@@ -242,7 +242,7 @@ chatgpt-instant-continue/
 ├── LICENSE                         # MIT
 ├── scripts/
 │   ├── auto_continue.py            # 主看护脚本（含判定逻辑）
-│   ├── run_watchdog.py             # 后台主管：守护主脚本，崩溃自动重启
+│   ├── run_watchdog.py             # 后台主管：守护主脚本，崩溃/卡死自动重启
 │   ├── win_input.py                # 安全输入层（键盘/鼠标/剪贴板还原）
 │   ├── 启动续推.bat                 # 前台启动（Windows）
 │   └── 停止续推.bat                 # 停止（Windows）
@@ -251,6 +251,12 @@ chatgpt-instant-continue/
 ```
 
 日志写在 `scripts/logs/`。
+
+> **存活自检**：`scripts/worker_heartbeat.txt` 每轮循环刷新一次。
+> 如果主日志长时间不再增长、而心跳文件也停了，说明看护进程卡死了
+> （`pywinauto` 在 Chromium 输入框上的 `set_edit_text` 会永久阻塞）。
+> 主管会在 120 秒后自动强杀并重启；排查方法见
+> `references/troubleshooting.md` 第 7.1 节（含 `py-spy` 抓堆栈定位法）。
 
 ---
 
