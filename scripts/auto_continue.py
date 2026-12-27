@@ -323,54 +323,6 @@ def get_window():
     return None
 
 
-def ensure_window_on_primary(win):
-    """
-    窗口位置守卫：多屏环境下 ChatGPT 窗口可能被挪到副屏（甚至黑屏/未显示的
-    副屏），此时 UIA 按钮坐标超出可见区域，点击落空 = 看似「输了继续不发送」。
-    发现窗口不在主屏可见范围内，就自动拉回主屏。
-    """
-    try:
-        import ctypes as _ct
-        from ctypes import wintypes as _wt
-        u = _ct.windll.user32
-        hwnd = int(win.handle)
-        r = _wt.RECT()
-        if not u.GetWindowRect(hwnd, _ct.byref(r)):
-            return False
-        # 枚举所有显示器，取左上角为主屏的那块
-        monitors = []
-        MONITORENUMPROC = _ct.WINFUNCTYPE(
-            _ct.c_bool, _wt.HMONITOR, _wt.HDC,
-            _ct.POINTER(_wt.RECT), _wt.LPARAM)
-        def _cb(hm, hdc, rc, lp):
-            monitors.append((rc.contents.left, rc.contents.top,
-                             rc.contents.right, rc.contents.bottom))
-            return True
-        u.EnumDisplayMonitors(None, None, MONITORENUMPROC(_cb), 0)
-        if not monitors:
-            return False
-        # 主屏 = 面积最大的那块（副屏可能在负坐标，不能按 left 最小选）
-        primary = max(monitors, key=lambda m: (m[2] - m[0]) * (m[3] - m[1]))
-        pl, pt, pr, pb = primary
-        pw, ph = pr - pl, pb - pt
-        # 窗口中心点是否落在主屏内
-        cx, cy = (r.left + r.right) // 2, (r.top + r.bottom) // 2
-        if pl <= cx <= pr and pt <= cy <= pb:
-            return False  # 已在主屏，不动
-        # 拉回主屏，大小不超过主屏的 70%
-        nw = min(int(win.rectangle().width()), int(pw * 0.7))
-        nh = min(int(win.rectangle().height()), int(ph * 0.75))
-        nx, ny = pl + 80, pt + 60
-        u.ShowWindow(hwnd, 9)  # SW_RESTORE
-        u.MoveWindow(hwnd, nx, ny, nw, nh, True)
-        log("窗口跑出主屏(%d,%d)，已自动拉回主屏 (%d,%d,%d,%d)"
-            % (cx, cy, nx, ny, nw, nh))
-        return True
-    except Exception as e:
-        log("窗口位置守卫异常: %r" % (e,))
-        return False
-
-
 def scan_nodes(win, max_depth=40):
     res = []
 
@@ -814,16 +766,23 @@ def _send_core(win, st, edit):
             pass
         return False
 
-    # 5) 点击发送（点击前再确认窗口在主屏，避免坐标落到屏外）
-    ensure_window_on_primary(win)
-    nodes = scan_nodes(win)
+    # 5) 点击发送
+    # 注意：不强行移动窗口！用户会主动把 ChatGPT 放到任意屏幕（含副屏）。
+    # 只要进程声明了 DPI-aware，UIA 物理坐标与 SetCursorPos 就一致，
+    # 窗口在哪个屏都能直接点中，无需挪动窗口。
+    # 找按钮加短重试：粘贴后 UI 可能瞬时抖动一下按钮名，避免偶发误判放弃。
     btn = None
-    for ct, name, _cls, el in nodes:
-        if ct == "Button" and ("发送" in name or "send" in name.lower()):
-            btn = el
+    for _try in range(4):
+        nodes = scan_nodes(win)
+        for ct, name, _cls, el in nodes:
+            if ct == "Button" and ("发送" in name or "send" in name.lower()):
+                btn = el
+                break
+        if btn is not None:
             break
+        time.sleep(0.5)
     if btn is None:
-        log("  找不到发送按钮，放弃")
+        log("  找不到发送按钮（重试4次仍无），放弃")
         return False
     try:
         click_element(btn)
@@ -1017,9 +976,6 @@ def main():
             elif expected_title is None:
                 time.sleep(CONFIG["poll_interval"])
                 continue
-
-        # --- 窗口位置守卫：多屏下被挪到副屏/屏外会导致点击落空 ---
-        ensure_window_on_primary(win)
 
         # --- 状态判定 ---
         busy = st["has_stop"]

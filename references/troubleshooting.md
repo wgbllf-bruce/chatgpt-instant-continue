@@ -319,21 +319,23 @@ CRC / 回执编号等特征识别）。你自己打的字会被识别为用户�
 日志出现 `发送后输入框仍有内容，可能未发出` / `!!! 发送失败，稍后重试`，
 而输入框里留着「继续」，ChatGPT 一直不推进。
 
-### 根因（两个叠加）
-1. **窗口跑到副屏**：多屏环境下 ChatGPT 窗口可能被挪到副屏（甚至是黑的/未
-   显示的副屏），发送按钮的 UIA 坐标落在可见区域外，点击自然落空。
-2. **DPI-aware 不一致**：系统 125% 缩放时，非 DPI-aware 进程拿到的 UIA 坐标
-   是物理像素，而 `SetCursorPos` 被 Windows 虚拟化缩放 1.25 倍，点击偏差到屏外。
-   实测：窗口物理 (100,80,1500,1080)，非 DPI-aware 点击全部落空；
-   声明 `SetProcessDpiAwarenessContext(Per-Monitor V2)` 后坐标对齐、点击生效。
+### 根因
+系统 125% 缩放、双屏时，worker 若**非 DPI-aware**：UIA 返回的是物理像素坐标，
+而 `SetCursorPos` 被 Windows 虚拟化缩放 1.25 倍，点击偏差到屏外 → 发送按钮点不到。
+窗口放在副屏（负坐标）时问题最明显。
 
 ### 修复（已内置）
-- `auto_continue.py` 开头（任何 UIA 调用之前）声明 DPI-aware
-- 新增 `ensure_window_on_primary(win)`：每轮状态判定前 + 点击发送前，
-  检测窗口中心是否在主屏（按面积最大的显示器判定，不能按 left 最小，因为
-  副屏可能在负坐标），不在就自动 `MoveWindow` 拉回主屏
-- 日志会记录 `窗口跑出主屏(...)，已自动拉回主屏 (...)`
+- `auto_continue.py` 开头（任何 UIA 调用之前）声明
+  `SetProcessDpiAwarenessContext(Per-Monitor V2)`，让 UIA 与 `SetCursorPos`
+  统一为物理坐标。**窗口放在主屏还是副屏都能正常点击，脚本绝不移动窗口。**
+- 找发送按钮加 4 次短重试（0.5s 间隔），吸收粘贴后 UI 瞬时抖动。
+
+### 重要：不要强行把窗口拉回主屏
+早期版本曾加过 `ensure_window_on_primary()` 自动把窗口 MoveWindow 回主屏——
+这是**错误做法**：用户会主动把 ChatGPT 放到任意屏幕（含副屏），强行拽回会
+跟用户抢窗口，且反复 MoveWindow 会让坐标一直变、输入写不进去。已移除。
+正确思路是「适应窗口所在屏」，而不是「挪动窗口」，DPI-aware 即可做到。
 
 ### 手动应急
-若窗口又跑到副屏，可直接把 ChatGPT 窗口拖回主屏，或重启计划任务（先结束残留
-的 `auto_continue.py` / `run_watchdog.py` python 进程，再 `Start-ScheduledTask`）。
+若发送仍异常，重启计划任务（先结束残留的 `auto_continue.py` / `run_watchdog.py`
+python 进程，再 `Start-ScheduledTask`）。
