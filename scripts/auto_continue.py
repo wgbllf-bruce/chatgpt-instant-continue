@@ -323,6 +323,67 @@ def get_window():
     return None
 
 
+def online_monitors():
+    """当前所有在线显示器的物理矩形列表（DPI-aware 下与 UIA 坐标一致）"""
+    import ctypes as _ct
+    from ctypes import wintypes as _wt
+    u = _ct.windll.user32
+    out = []
+    MP = _ct.WINFUNCTYPE(_ct.c_bool, _wt.HMONITOR, _wt.HDC,
+                         _ct.POINTER(_wt.RECT), _wt.LPARAM)
+    def _cb(hm, hdc, rc, lp):
+        out.append((rc.contents.left, rc.contents.top,
+                    rc.contents.right, rc.contents.bottom))
+        return True
+    u.EnumDisplayMonitors(None, None, MP(_cb), 0)
+    return out
+
+
+def check_display_topology(win):
+    """
+    显示器拓扑自适应：关掉主屏 / 插拔显示器时，Windows 会把剩余屏幕提升为
+    主屏并重排虚拟坐标（如副屏从 -1920,234 挪到 0,0）。这可能导致 ChatGPT
+    窗口残留在屏外、UIA 引用失效 → 自动控制中断。
+
+    策略（尊重用户把窗口放任意屏的意愿，绝不抢窗口）：
+      - 只在「窗口完全落在所有在线显示器之外」时，才把它移回最大的在线屏
+      - 窗口只要有部分可见，就完全不动它的位置
+    返回 (是否发生变化, 可能更新的 win)。
+    """
+    import ctypes as _ct
+    from ctypes import wintypes as _wt
+    u = _ct.windll.user32
+    mons = online_monitors()
+    if not mons:
+        return False, win
+    changed = False
+    try:
+        hwnd = int(win.handle)
+        r = _wt.RECT()
+        if not u.GetWindowRect(hwnd, _ct.byref(r)):
+            return False, win
+        # 是否与任一在线显示器有交集（有交集 = 可见，不动）
+        visible = any(
+            not (r.right <= m[0] or r.left >= m[2] or
+                 r.bottom <= m[1] or r.top >= m[3])
+            for m in mons)
+        if not visible:
+            # 窗口完全跑出所有屏 → 救回最大的在线屏
+            big = max(mons, key=lambda m: (m[2]-m[0])*(m[3]-m[1]))
+            bw, bh = big[2]-big[0], big[3]-big[1]
+            nw, nh = min(int(win.rectangle().width()), int(bw*0.9)), \
+                     min(int(win.rectangle().height()), int(bh*0.9))
+            nx, ny = big[0] + (bw - nw)//2, big[1] + (bh - nh)//2
+            u.ShowWindow(hwnd, 9)  # SW_RESTORE
+            u.MoveWindow(hwnd, nx, ny, nw, nh, True)
+            log("窗口跑出所有在线显示器，已救回可见屏 (%d,%d,%d,%d)"
+                % (nx, ny, nw, nh))
+            changed = True
+    except Exception as e:
+        log("显示器拓扑自检异常: %r" % (e,))
+    return changed, win
+
+
 def scan_nodes(win, max_depth=40):
     res = []
 
@@ -854,9 +915,22 @@ def main():
     last_reply = ""
     paused_state = None
     paused_last_state = None
+    last_monitors = online_monitors()
 
     while True:
         heartbeat()
+
+        # --- 显示器拓扑自适应：关主屏/插拔显示器导致坐标重排时自愈 ---
+        mons = online_monitors()
+        if mons != last_monitors:
+            log("显示器拓扑变化: %s -> %s" % (last_monitors, mons))
+            last_monitors = mons
+            stable_count = 0
+            # 句柄可能失效，重新获取一次主窗口
+            alt = get_window()
+            if alt is not None:
+                win = alt
+        check_display_topology(win)
         if os.path.exists(CONFIG["stop_file"]):
             log("检测到停止标记，退出。共发送 %d 轮。" % turns)
             return 0
