@@ -78,8 +78,21 @@ def describe():
     else:
         lines.append("看护进程：未运行（没有心跳文件）")
 
-    lines.append("目标会话：%s" % (os.environ.get("CICC_TARGET") or "未指定"))
+    # 优先读注册表里的真实配置（计划任务启动的 worker 从这里取），
+    # 避免 status 拿到调用者旧的环境变量快照而显示过期的目标会话
+    target = _registry_env("CICC_TARGET") or os.environ.get("CICC_TARGET")
+    lines.append("目标会话：%s" % (target or "未指定"))
     return "\n".join(lines)
+
+
+def _registry_env(name):
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
+            v, _ = winreg.QueryValueEx(k, name)
+            return v
+    except Exception:
+        return None
 
 
 # ---------------- 操作 ----------------
