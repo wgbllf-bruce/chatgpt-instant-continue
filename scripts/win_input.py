@@ -30,6 +30,7 @@ import time
 from ctypes import wintypes
 
 _user32 = ctypes.windll.user32
+_kernel32 = ctypes.windll.kernel32
 try:
     _user32.SetProcessDPIAware()
 except Exception:
@@ -149,28 +150,46 @@ def seconds_since_last_input():
         lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
         if not _user32.GetLastInputInfo(ctypes.byref(lii)):
             return 999.0
-        now = _user32.GetTickCount()
+        # GetTickCount 属于 kernel32，不是 user32（用错 DLL 会抛异常，
+        # 导致本函数永远返回 999 兜底值、空闲检测形同虚设）
+        now = _kernel32.GetTickCount()
         diff = (now - lii.dwTime) & 0xFFFFFFFF
         return diff / 1000.0
     except Exception:
         return 999.0
 
 
-def user_using_keyboard(grace_seconds=4.0):
+def user_using_keyboard(grace_seconds=4.0, unattended_idle=45.0):
     """
-    判断用户此刻是否正在用键盘。
-    依据：
-      1) 任一修饰键处于按下状态（用户正在用快捷键）—— 最强信号
-      2) 最近 grace_seconds 秒内有输入，且键盘按键被标记为「按过」
-    GetLastInputInfo 不区分键/鼠，因此额外要求键盘按键活动标志，
-    以免用户只是在动鼠标就被误判为「正在打字」。
+    判断用户此刻是否正在用键盘（用于「用户在用电脑时不抢焦点」）。
+
+    关键场景：屏幕常亮、长期无人动键鼠时，必须照常推进自动续推。
+    但如果某个修饰键（Ctrl/Shift/Alt）因远程桌面切换、输入法或历史残留
+    而「卡住」在按下状态，modifiers_down() 会一直非空 → 看护永远静默等待，
+    表现为「没人动反而不执行」。
+
+    因此引入 unattended_idle（无人值守阈值，默认 45 秒）：
+      - 距上次任意输入 >= unattended_idle 秒：判定为「长期无人操作」，
+        即使修饰键显示按下也视为卡住，先强制释放一次再放行（返回 False）。
+      - 否则，若任一修饰键按下：用户正在用快捷键，返回 True。
+      - 否则，若距上次输入 < grace_seconds 且有按键活动标志：
+        用户正在打字，返回 True。
+      - 其余情况返回 False（用户空闲，可以推进）。
     """
+    try:
+        idle = seconds_since_last_input()
+    except Exception:
+        idle = 999.0
+
+    # 长期无人操作：不被卡住的修饰键挡住，自愈后放行
+    if idle >= unattended_idle:
+        if modifiers_down():
+            release_modifiers()
+        return False
+
     if modifiers_down():
         return True
-    try:
-        if seconds_since_last_input() >= grace_seconds:
-            return False
-    except Exception:
+    if idle >= grace_seconds:
         return False
     for vk in _ACTIVE_VKS:
         try:

@@ -791,13 +791,15 @@ def _send_core(win, st, edit):
         if not ok:
             return False
 
-    # 6) 确认真的发出去了
-    time.sleep(1.2)
-    after = uia_get_value(edit, timeout=3.0)
-    if after is not None and after.strip() == CONFIG["message"].strip():
-        log("  发送后输入框仍有内容，可能未发出")
-        return False
-    return True
+    # 6) 确认真的发出去了（轮询最多 6 秒，避免 ChatGPT 反应慢时误判失败）
+    #    点击发送后输入框清空 = 发出；若一直不清空才算真失败。
+    for _ in range(12):
+        time.sleep(0.5)
+        after = uia_get_value(edit, timeout=3.0)
+        if after is None or after.strip() != CONFIG["message"].strip():
+            return True
+    log("  发送后输入框仍有内容（等待6秒未清空），可能未发出")
+    return False
 
 
 # ==================== 主循环 ====================
