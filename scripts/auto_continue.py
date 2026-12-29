@@ -934,6 +934,19 @@ def send_message(win, st):
 
 
 def _send_core(win, st, edit):
+    # 0) 发送前确认窗口所在屏幕在正常渲染
+    #    混合显卡下副屏会冻结：进程活着、UIA 能读，但画面不刷新，
+    #    ChatGPT 前台渲染停滞导致「发了也不出回复」。先迁到在渲染的屏。
+    try:
+        if check_screen_rendering(win):
+            log("  发送前发现窗口所在屏冻结，已迁移到在渲染的屏幕")
+            # 迁移后窗口/元素引用可能失效，重新取一次
+            st2 = analyze(scan_nodes(win))
+            if st2["edit"] is not None:
+                edit = st2["edit"]
+    except Exception:
+        pass
+
     # 1) 真实点击聚焦（Chromium 内部输入框只有真实点击才拿到活动焦点）
     try:
         click_element(edit)
@@ -1083,7 +1096,7 @@ def main():
     paused_last_state = None
     busy_since = None
     last_monitors = online_monitors()
-    next_render_check = time.time() + 60.0
+    next_render_check = time.time() + 30.0
 
     while True:
         heartbeat()
@@ -1100,11 +1113,11 @@ def main():
                 win = alt
         check_display_topology(win)
 
-        # --- 屏幕渲染健康巡检（低频，每 60 秒一次）---
+        # --- 屏幕渲染健康巡检（每 30 秒一次）---
         # 混合显卡笔记本上，副屏可能冻结不刷新：进程活着、UIA 能读，
         # 但用户看不见界面、ChatGPT 也不出回复。此时把窗口迁到在渲染的屏幕。
         if time.time() >= next_render_check:
-            next_render_check = time.time() + 60.0
+            next_render_check = time.time() + 30.0
             if check_screen_rendering(win):
                 stable_count = 0
         if os.path.exists(CONFIG["stop_file"]):

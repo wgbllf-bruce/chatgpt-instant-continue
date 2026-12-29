@@ -510,3 +510,20 @@ ChatGPT 前台渲染停滞，回复流也出不来。
 ### 根治建议（更省事）
 把 ChatGPT 窗口放在**接独显的主屏**上，或在 BIOS/显卡控制里让两块屏都由
 独显输出（Optimus 的 display mode）。这样副屏不会再冻结。
+
+### 关键：显示器超时必须设为「永不」
+冻结的**直接触发原因**是 Windows 的「在此时间后关闭显示」超时（本机实测
+交流电 600 秒 = 10 分钟）。无人操作 10 分钟后屏幕关闭，核显那块屏就停止刷新。
+
+```powershell
+powercfg /change monitor-timeout-ac 0   # 接电源时永不关屏
+powercfg /change monitor-timeout-dc 0   # 用电池时永不关屏
+powercfg /query SCHEME_CURRENT SUB_VIDEO VIDEOIDLE   # 确认索引为 0x0
+```
+同时确认睡眠/休眠超时也是 0（`powercfg /query SCHEME_CURRENT SUB_SLEEP`），
+否则睡眠唤醒会中断 ChatGPT 前台渲染。快速启动建议禁用，避免休眠丢会话。
+
+### 无人值守加固（v1.6）
+- 渲染巡检间隔从 60 秒收紧到 **30 秒**
+- `_send_core` 发送前再查一次渲染状态：窗口所在屏冻结就**先迁移再发**，
+  避免「消息发出去了但界面不刷新、回复也不出」
