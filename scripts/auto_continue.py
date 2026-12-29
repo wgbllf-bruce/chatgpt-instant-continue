@@ -85,6 +85,10 @@ CONFIG = {
     "keyboard_idle_grace": 4.0,
     "off_target_debounce": 3,
     "nav_retry_interval": 15.0,
+    # BUSY 超时保护：ChatGPT 某轮可能卡在「正在思考」数小时不结束（实测 5 小时），
+    # 看护若一直等 BUSY 就永远不发下一轮。超过此秒数就点一次「停止生成」打断，
+    # 让它回归 IDLE 后继续发「继续」。0 = 关闭。
+    "busy_timeout": 1800.0,  # 30 分钟
     "dry_run": False,
     # 无条件续推：True = 只要本轮结束就发「继续」，不再判断「是否需要人类决策」。
     # 仅在用户明确要求「不管什么就发继续」时开启。此时若 AI 在提问，它会自问自答
@@ -714,6 +718,30 @@ def navigate_to_target(win, keyword, good_name=None):
     return False
 
 
+def stop_generation(win):
+    """点「停止生成」按钮，打断卡死的 BUSY 轮次。返回是否点到。"""
+    try:
+        nodes = scan_nodes(win)
+        btn = None
+        for ct, name, _cls, el in nodes:
+            if ct == "Button" and ("停止" in name or "stop" in name.lower()):
+                btn = el
+                break
+        if btn is None:
+            return False
+        try:
+            click_element(btn)
+        except Exception:
+            ok, _ = _uia_call(lambda: btn.invoke(), 3.0, "调用停止按钮")
+            if not ok:
+                return False
+        time.sleep(1.5)
+        return True
+    except Exception as e:
+        log("点停止生成异常: %r" % (e,))
+        return False
+
+
 # ==================== 发送 ====================
 def send_message(win, st):
     """
@@ -915,6 +943,7 @@ def main():
     last_reply = ""
     paused_state = None
     paused_last_state = None
+    busy_since = None
     last_monitors = online_monitors()
 
     while True:
@@ -1063,8 +1092,21 @@ def main():
 
         if busy:
             stable_count = 0
+            now = time.time()
+            if busy_since is None:
+                busy_since = now
+            elif CONFIG["busy_timeout"] > 0 and (now - busy_since) >= CONFIG["busy_timeout"]:
+                log("BUSY 持续 %.1f 分钟，疑似生成卡死，尝试点「停止生成」打断"
+                    % ((now - busy_since) / 60.0))
+                if stop_generation(win):
+                    log("已点「停止生成」，等待回归 IDLE 后继续")
+                    busy_since = None
+                else:
+                    # 没点到就再等一小段重试，避免每轮狂点
+                    busy_since = now - CONFIG["busy_timeout"] + 60
             time.sleep(CONFIG["poll_interval"])
             continue
+        busy_since = None
 
         if st["edit_value"]:
             # 输入框有内容：先判断是「用户在打字」还是「AI 残留草稿」
@@ -1134,6 +1176,8 @@ def apply_cli():
     p.add_argument("--settle", type=float, default=None)
     p.add_argument("--max-turns", type=int, default=None)
     p.add_argument("--max-minutes", type=float, default=None)
+    p.add_argument("--busy-timeout", type=float, default=None,
+                   help="BUSY 超过此秒数点停止打断卡死轮次，0=关闭，默认 1800")
     p.add_argument("--window", default=None, help="窗口标题关键字，默认 ChatGPT")
     p.add_argument("--no-restore-mouse", action="store_true", help="不还原鼠标/剪贴板（调试用）")
     p.add_argument("--dry-run", action="store_true", help="只检测不发送")
@@ -1154,6 +1198,8 @@ def apply_cli():
         CONFIG["cooldown_after_send"] = a.cooldown
     if a.settle is not None:
         CONFIG["settle_after_done"] = a.settle
+    if a.busy_timeout is not None:
+        CONFIG["busy_timeout"] = a.busy_timeout
     if a.max_turns is not None:
         CONFIG["max_turns"] = a.max_turns
     if a.max_minutes is not None:

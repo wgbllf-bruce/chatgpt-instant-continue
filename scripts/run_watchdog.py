@@ -39,6 +39,8 @@ MAX_TURNS = os.environ.get("CICC_MAX_TURNS", "0")
 MAX_MINUTES = os.environ.get("CICC_MAX_MINUTES", "0")
 # 无条件续推模式：设为 1 时，本轮结束就发「继续」，不判断是否需要人类决策
 FORCE = os.environ.get("CICC_FORCE", "0")
+# BUSY 超时（秒）：ChatGPT 卡在「正在思考」超过此秒数就点停止打断，0=关闭
+BUSY_TIMEOUT = os.environ.get("CICC_BUSY_TIMEOUT", "1800")
 
 
 def w(msg):
@@ -60,7 +62,8 @@ def main():
             "--max-minutes", MAX_MINUTES,
             "--poll-interval", "2",
             "--stable-samples", "3",
-            "--cooldown", "10"]
+            "--cooldown", "10",
+            "--busy-timeout", BUSY_TIMEOUT]
     if TARGET:
         args += ["--target", TARGET]
     if FORCE == "1":
