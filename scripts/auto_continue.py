@@ -103,6 +103,17 @@ CONFIG = {
         "中山/云浮/汕头官方录取结果。原则：不提前合并未经核验的数据，"
         "不重复已验收采集。本条之后我会持续发送「继续」。"
     ),
+    # ★ 多会话模式：一个看护进程轮流管理多个会话，避免多进程抢同一个输入框。
+    # 格式：JSON 字符串，键是会话标识，值是配置：
+    #   {"<标识>": {"target": "标题关键字", "project": "项目名",
+    #               "prefix": "标题前缀-", "message": "交接消息"}}
+    # 键任意（如 a/b），只用于日志区分。target 为空表示锁定该会话当前窗口。
+    # 例：
+    #   {"jin": {"target":"规划升学就业程序-6","project":"6.外公帮百宝箱",
+    #            "prefix":"【锦程帮】规划升学就业程序-"},
+    #    "ava": {"target":"阿瓦隆&中国战旗部署上线","project":"6.外公帮百宝箱",
+    #            "prefix":"2- 阿瓦隆&中国战旗部署上线-"}}
+    "sessions": "",
     "dry_run": False,
     # 无条件续推：True = 只要本轮结束就发「继续」，不再判断「是否需要人类决策」。
     # 仅在用户明确要求「不管什么就发继续」时开启。此时若 AI 在提问，它会自问自答
@@ -857,6 +868,71 @@ def navigate_to_target(win, keyword, good_name=None):
     return False
 
 
+def save_slot(states, key, **kw):
+    """把当前状态写回会话槽"""
+    if not states or key not in states:
+        return
+    st_obj = states[key]
+    for k, v in kw.items():
+        st_obj[k] = v
+
+
+def next_slot(states, session_cfgs, slot_idx, cur_key, vars_map):
+    """
+    多会话：把当前状态写回槽位并轮到下一个会话。
+    vars_map: {'turns':turns, 'stable_count':..., ...}
+    返回新的 slot_idx
+    """
+    if not states:
+        return slot_idx
+    save_slot(states, cur_key, **vars_map)
+    return (slot_idx + 1) % len(session_cfgs)
+
+
+def parse_sessions():
+    """
+    解析多会话配置（CONFIG['sessions']，JSON 字符串）。
+    返回 [(标识, {target, project, prefix, message}), ...]
+    未配置时返回 []，表示走单会话模式。
+    """
+    raw = (CONFIG.get("sessions") or "").strip()
+    if not raw:
+        return []
+    try:
+        import json
+        data = json.loads(raw)
+    except Exception as e:
+        log("!! sessions 配置解析失败: %r" % (e,))
+        return []
+    if not isinstance(data, dict):
+        return []
+    out = []
+    for key, cfg in data.items():
+        if not isinstance(cfg, dict):
+            continue
+        out.append((str(key), {
+            "target": (cfg.get("target") or "").strip(),
+            "project": (cfg.get("project") or "").strip(),
+            "prefix": (cfg.get("prefix") or "").strip(),
+            "message": cfg.get("message") or CONFIG.get("handoff_message", "继续"),
+        }))
+    return out
+
+
+def switch_to_session(win, target):
+    """切换到目标会话（点侧边栏条目），返回是否成功"""
+    if not target:
+        return True
+    try:
+        res = navigate_to_target(win, target, None)
+        if res:
+            time.sleep(1.2)
+            return True
+    except Exception as e:
+        log("切换会话异常: %r" % (e,))
+    return False
+
+
 def title_matches_target(title, target):
     """
     判断当前会话标题是否属于目标会话。
@@ -916,10 +992,11 @@ def is_conversation_full(nodes):
     return False
 
 
-def _current_seq(nodes):
+def _current_seq(nodes, prefix=None):
     """从侧边栏会话标题里解析当前最大序号（如 -6 => 6）"""
     import re
-    prefix = CONFIG.get("handoff_title_prefix", "").strip()
+    if prefix is None:
+        prefix = CONFIG.get("handoff_title_prefix", "").strip()
     seqs = []
     for ct, nm, cls, el in nodes:
         if not prefix or prefix in nm:
@@ -929,7 +1006,8 @@ def _current_seq(nodes):
     return max(seqs) if seqs else 0
 
 
-def create_next_session_in_project(win, nodes):
+def create_next_session_in_project(win, nodes, project=None, prefix=None,
+                                   message=None, tag=""):
     """
     会话超限时，在【原有项目内】新建接续会话：
       1) 点侧边栏「在 <项目> 中开启新聊天」（保证继承项目资料/资产/文件）
@@ -938,10 +1016,15 @@ def create_next_session_in_project(win, nodes):
 
     返回 (是否成功, 新会话标题)
     """
-    project = CONFIG.get("handoff_project", "").strip()
-    prefix = CONFIG.get("handoff_title_prefix", "").strip()
+    if project is None:
+        project = CONFIG.get("handoff_project", "").strip()
+    if prefix is None:
+        prefix = CONFIG.get("handoff_title_prefix", "").strip()
+    if message is None:
+        message = CONFIG.get("handoff_message", "继续")
+    pfx = ("[%s] " % tag) if tag else ""
     if not project:
-        log("!! 会话超限但未配置 handoff_project，无法在原有项目内新建")
+        log("%s!! 会话超限但未配置 handoff_project，无法在原有项目内新建" % pfx)
         return False, None
 
     # 1) 找「在 <project> 中开启新聊天」按钮
@@ -959,13 +1042,13 @@ def create_next_session_in_project(win, nodes):
                     btn = el
                     break
     if btn is None:
-        log("!! 找不到「在 %s 中开启新聊天」按钮" % project)
+        log("%s!! 找不到「在 %s 中开启新聊天」按钮" % (pfx, project))
         return False, None
 
-    seq = _current_seq(nodes) + 1
+    seq = _current_seq(nodes, prefix) + 1
     target_name = "%s%d" % (prefix, seq) if prefix else ""
-    log("会话已达上限：在原有项目 %r 内新建接续会话（目标 %s）"
-        % (project, target_name or "自动命名"))
+    log("%s会话已达上限：在原有项目 %r 内新建接续会话（目标 %s）"
+        % (pfx, project, target_name or "自动命名"))
 
     _wi.self_op_begin()
     try:
@@ -977,11 +1060,11 @@ def create_next_session_in_project(win, nodes):
         st2 = analyze(nodes2)
         edit = st2["edit"]
         if edit is None:
-            log("!! 新建会话后找不到输入框")
+            log("%s!! 新建会话后找不到输入框" % pfx)
             return False, None
 
         # 3) 写交接消息（含命名指令）
-        msg = CONFIG.get("handoff_message", "继续")
+        msg = message
         if target_name:
             msg = "请将会话命名为「%s」。\n" % target_name + msg
         click_element(edit)
@@ -1255,6 +1338,52 @@ def main():
 
     log("已锁定窗口")
     start = time.time()
+
+    # ★ 多会话模式：把状态按会话槽存放，轮流推进
+    session_cfgs = parse_sessions()
+    multi = len(session_cfgs) > 0
+    if multi:
+        log("多会话模式启动，共 %d 个会话：%s"
+            % (len(session_cfgs), ", ".join(k for k, _ in session_cfgs)))
+        states = {}
+        for key, cfg in session_cfgs:
+            states[key] = {
+                "cfg": cfg,
+                "turns": 0, "stable_count": 0, "last_state": None,
+                "expected_title": None, "title_votes": {}, "good_item": None,
+                "off_target_streak": 0, "last_reply": "", "busy_since": None,
+                "last_check": 0.0, "seq": 0,
+            }
+        slot_idx = 0
+        cur_key = session_cfgs[0][0]
+    else:
+        states = None
+        session_cfgs = []
+
+    def _stash():
+        """把当前局部状态写回当前会话槽（多会话模式用）"""
+        if not multi:
+            return
+        st_obj = states[cur_key]
+        st_obj["turns"] = turns
+        st_obj["stable_count"] = stable_count
+        st_obj["last_state"] = last_state
+        st_obj["expected_title"] = expected_title
+        st_obj["title_votes"] = title_votes
+        st_obj["good_item"] = good_item
+        st_obj["off_target_streak"] = off_target_streak
+        st_obj["last_reply"] = last_reply
+        st_obj["busy_since"] = busy_since
+
+    def _advance():
+        """写回状态并轮到下一个会话槽；返回 True 表示已切槽"""
+        if not multi:
+            return False
+        _stash()
+        nonlocal slot_idx
+        slot_idx = (slot_idx + 1) % len(session_cfgs)
+        return True
+
     turns = 0
     stable_count = 0
     last_state = None
@@ -1272,6 +1401,50 @@ def main():
 
     while True:
         heartbeat()
+
+        # ★ 多会话模式：轮转到下一个会话槽，切到目标会话后再走下面的单会话逻辑。
+        #   单进程顺序处理，避免两个进程抢同一个 ChatGPT 输入框。
+        if multi:
+            key, cfg = session_cfgs[slot_idx]
+            st_obj = states[key]
+            cur_key = key
+            # 状态变量绑定到当前槽
+            turns = st_obj["turns"]
+            stable_count = st_obj["stable_count"]
+            last_state = st_obj["last_state"]
+            expected_title = st_obj["expected_title"]
+            title_votes = st_obj["title_votes"]
+            good_item = st_obj["good_item"]
+            off_target_streak = st_obj["off_target_streak"]
+            last_reply = st_obj["last_reply"]
+            busy_since = st_obj["busy_since"]
+            # 切到该会话
+            tgt = cfg["target"]
+            if tgt:
+                cur_title = ""
+                try:
+                    cur_title = analyze(scan_nodes(win)).get("conv_title", "") or ""
+                except Exception:
+                    pass
+                if not title_matches_target(cur_title, tgt):
+                    if not switch_to_session(win, tgt):
+                        st_obj["last_check"] = time.time()
+                        slot_idx = (slot_idx + 1) % len(session_cfgs)
+                        time.sleep(CONFIG["poll_interval"])
+                        continue
+                    expected_title = None
+                    title_votes = {}
+            # 本槽本轮处理完后切到下一个槽
+            st_obj["turns"] = turns
+            st_obj["stable_count"] = stable_count
+            st_obj["last_state"] = last_state
+            st_obj["expected_title"] = expected_title
+            st_obj["title_votes"] = title_votes
+            st_obj["good_item"] = good_item
+            st_obj["off_target_streak"] = off_target_streak
+            st_obj["last_reply"] = last_reply
+            st_obj["busy_since"] = busy_since
+            st_obj["last_check"] = time.time()
 
         # --- 显示器拓扑自适应：关主屏/插拔显示器导致坐标重排时自愈 ---
         mons = online_monitors()
@@ -1366,6 +1539,9 @@ def main():
                 log("检测到用户正在使用键盘，看护进入静默等待（不抢焦点）")
                 user_busy_logged = True
             stable_count = 0
+            if _advance():
+                time.sleep(1.0)
+                continue
             time.sleep(CONFIG["poll_interval"])
             continue
         if user_busy_logged:
@@ -1374,7 +1550,10 @@ def main():
 
         # --- 会话长度上限：在原有项目内自动新建接续会话 ---
         # 超限提示在虚拟滚动区，可能不在当前视口；用 UIA 全文+滚动搜索。
-        if CONFIG.get("handoff_project"):
+        _h_project = (cfg.get("project") if multi else CONFIG.get("handoff_project", "")).strip()
+        _h_prefix = (cfg.get("prefix") if multi else CONFIG.get("handoff_title_prefix", "")).strip()
+        _h_msg = (cfg.get("message") if multi else CONFIG.get("handoff_message", "继续"))
+        if _h_project:
             try:
                 # 超限提示在虚拟滚动区，需先点「滚动到底部」让它进入视口
                 cur_nodes = scan_nodes(win, max_depth=60)
@@ -1388,8 +1567,11 @@ def main():
                         break
                 full = scan_nodes(win, max_depth=60)
                 if is_conversation_full(full):
-                    log("检测到会话已达长度上限，准备在原有项目内新建接续会话")
-                    ok, new_title = create_next_session_in_project(win, full)
+                    log("[%s] 检测到会话已达长度上限，准备在原有项目内新建接续会话"
+                        % (cur_key if multi else "会话"))
+                    ok, new_title = create_next_session_in_project(
+                        win, full, _h_project, _h_prefix, _h_msg,
+                        tag=(cur_key if multi else ""))
                     if ok:
                         # 重置状态，让看护锁定新会话继续推进
                         expected_title = None
@@ -1406,15 +1588,20 @@ def main():
 
         # --- 会话守卫 ---
         title = st["conv_title"]
-        target = CONFIG["target_conversation"].strip()
+        # 多会话时用当前槽自己的 target；单会话用全局配置
+        target = (cfg["target"] if multi else CONFIG["target_conversation"]).strip()
         if target:
             if not title or not title_matches_target(title, target):
                 off_target_streak += 1
                 if off_target_streak < CONFIG["off_target_debounce"]:
+                    if _advance():
+                        time.sleep(1.0)
+                        continue
                     time.sleep(CONFIG["poll_interval"])
                     continue
-                log("当前会话=%r，不在目标 %r 上（持续 %d 次），尝试切回..."
-                    % (title, target, off_target_streak))
+                log("[%s] 当前会话=%r，不在目标 %r 上（持续 %d 次），尝试切回..."
+                    % (cur_key if multi else "会话", title, target,
+                       off_target_streak))
                 res = navigate_to_target(win, target, good_item)
                 if res:
                     good_item = res
@@ -1428,7 +1615,8 @@ def main():
             off_target_streak = 0
             if expected_title is None:
                 expected_title = title
-                log("已锁定目标会话: %r" % title)
+                log("[%s] 已锁定目标会话: %r"
+                    % (cur_key if multi else "会话", title))
         else:
             if title:
                 if expected_title is None:
@@ -1473,14 +1661,18 @@ def main():
             if busy_since is None:
                 busy_since = now
             elif CONFIG["busy_timeout"] > 0 and (now - busy_since) >= CONFIG["busy_timeout"]:
-                log("BUSY 持续 %.1f 分钟，疑似生成卡死，尝试点「停止生成」打断"
-                    % ((now - busy_since) / 60.0))
+                log("[%s] BUSY 持续 %.1f 分钟，疑似生成卡死，尝试点「停止生成」打断"
+                    % (cur_key if multi else "会话", (now - busy_since) / 60.0))
                 if stop_generation(win):
                     log("已点「停止生成」，等待回归 IDLE 后继续")
                     busy_since = None
                 else:
                     # 没点到就再等一小段重试，避免每轮狂点
                     busy_since = now - CONFIG["busy_timeout"] + 60
+            # ★ 多会话：当前在生成中，让位给下一个会话，别占着
+            if _advance():
+                time.sleep(1.0)
+                continue
             time.sleep(CONFIG["poll_interval"])
             continue
         busy_since = None
@@ -1489,6 +1681,9 @@ def main():
             # 输入框有内容：先判断是「用户在打字」还是「AI 残留草稿」
             if user_using_keyboard() or not looks_like_ai_draft(st["edit_value"]):
                 stable_count = 0
+                if _advance():
+                    time.sleep(1.0)
+                    continue
                 time.sleep(CONFIG["poll_interval"])
                 continue
             # 像 AI 草稿 → 允许进入发送流程，由发送逻辑负责清理
@@ -1496,7 +1691,14 @@ def main():
                 % st["edit_value"][:24])
 
         stable_count += 1
-        if stable_count < CONFIG["stable_samples"]:
+        # 多会话轮转时，每个槽轮到时 stable_count 会被清零再累加，
+        # 所以「连续 N 次确认」在轮转下永远达不到 —— 这里按多会话放宽为 1 次，
+        # 轮转本身已经保证了检查间隔（每个会话每轮至少被检查一次）。
+        need_samples = 1 if multi else CONFIG["stable_samples"]
+        if stable_count < need_samples:
+            if _advance():
+                time.sleep(1.0)
+                continue
             time.sleep(CONFIG["poll_interval"])
             continue
 
@@ -1522,6 +1724,9 @@ def main():
             log("[dry-run] 本轮已完成，将发送 %r（回复摘要：%r）"
                 % (CONFIG["message"], reply.strip()[-80:] if reply else ""))
             stable_count = 0
+            if _advance():
+                time.sleep(1.0)
+                continue
             time.sleep(CONFIG["poll_interval"])
             continue
 
@@ -1530,16 +1735,27 @@ def main():
         if os.path.exists(CONFIG["pause_file"]):
             log("发送前检测到挂起标记，本轮放弃发送（鼠标键盘保持不动）")
             stable_count = 0
+            if _advance():
+                time.sleep(1.0)
+                continue
             time.sleep(CONFIG["poll_interval"])
             continue
 
-        log(">>> 检测到本轮已完成（第 %d 轮），发送 %r" % (turns + 1, CONFIG["message"]))
+        log(">>> [%s] 检测到本轮已完成（第 %d 轮），发送 %r"
+            % (cur_key if multi else "会话", turns + 1, CONFIG["message"]))
         if send_message(win, st):
             turns += 1
-            log("<<< 已发送，本轮累计 %d 次" % turns)
+            log("<<< [%s] 已发送，本轮累计 %d 次"
+                % (cur_key if multi else "会话", turns))
         else:
-            log("!!! 发送失败，稍后重试")
+            log("!!! [%s] 发送失败，稍后重试" % (cur_key if multi else "会话"))
         stable_count = 0
+
+        # ★ 多会话：写回当前槽状态，轮到下一个会话
+        if _advance():
+            time.sleep(1.0)
+            continue
+
         time.sleep(CONFIG["cooldown_after_send"])
 
 
@@ -1553,6 +1769,9 @@ def apply_cli():
     p.add_argument("--settle", type=float, default=None)
     p.add_argument("--max-turns", type=int, default=None)
     p.add_argument("--max-minutes", type=float, default=None)
+    p.add_argument("--sessions", default=None,
+                   help="多会话配置 JSON：{\"标识\":{\"target\":\"标题\","
+                        "\"project\":\"项目名\",\"prefix\":\"前缀-\"}}")
     p.add_argument("--handoff-project", default=None,
                    help="会话超限时在哪个项目内新建（保证继承项目资料），如：6.外公帮百宝箱")
     p.add_argument("--handoff-prefix", default=None,
@@ -1579,6 +1798,8 @@ def apply_cli():
         CONFIG["cooldown_after_send"] = a.cooldown
     if a.settle is not None:
         CONFIG["settle_after_done"] = a.settle
+    if a.sessions is not None:
+        CONFIG["sessions"] = a.sessions
     if a.handoff_project is not None:
         CONFIG["handoff_project"] = a.handoff_project
     if a.handoff_prefix is not None:
