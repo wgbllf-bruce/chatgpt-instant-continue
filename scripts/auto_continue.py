@@ -388,6 +388,121 @@ def check_display_topology(win):
     return changed, win
 
 
+def screen_is_rendering(monitor_rect, hwnd=0, samples=2, interval=2.0):
+    """
+    检测某块屏幕当前是否在正常渲染（画面在变化）。
+
+    混合显卡（Optimus）笔记本上，副屏常挂在核显、主屏挂在独显。当独立显卡
+    接管输出或系统休眠时，非主显卡那块屏会**冻结画面**（进程还活着、UIA
+    还能读到内容，但画面不刷新）。此时：
+      - 用户看不到 ChatGPT，以为「自动控制停了」
+      - ChatGPT 前台渲染停滞，回复流也出不来
+    实测副屏连续 3 次采样像素哈希完全相同（311265f5f5d9）即属此状态。
+
+    注意：不能用「固定小块区域」判断 —— 静态界面（没人动）像素本来就不变，
+    会误判成冻结（实测主屏静态区域同样哈希不变）。
+    因此改为：**看整块屏幕在采样间隔内是否有任何像素变化**。
+    若完全无变化，则再看 ChatGPT 窗口所在区域是否有变化（生成中的界面会动）。
+
+    返回 True 表示画面在变化（健康）。
+    """
+    try:
+        from PIL import ImageGrab
+        import hashlib
+        left, top, right, bottom = monitor_rect
+        w = right - left
+        h = bottom - top
+        if w <= 10 or h <= 10:
+            return True
+        # 降采样后比较，降低开销又保留动态信息
+        bbox = (left, top, right, bottom)
+        hashes = []
+        for i in range(samples):
+            img = ImageGrab.grab(bbox=bbox)
+            small = img.convert("RGB").resize((160, 90))
+            hashes.append(hashlib.md5(small.tobytes()).hexdigest())
+            if i < samples - 1:
+                time.sleep(interval)
+        if len(set(hashes)) > 1:
+            return True   # 整屏有变化 -> 在渲染
+
+        # 整屏静止：再检查 ChatGPT 窗口所在区域是否有变化
+        # （生成中的回复会持续滚动/增长）
+        if hwnd:
+            try:
+                import ctypes as _ct
+                from ctypes import wintypes as _wt
+                u = _ct.windll.user32
+                r = _wt.RECT()
+                if u.GetWindowRect(hwnd, _ct.byref(r)):
+                    wb = (max(r.left, left), max(r.top, top),
+                          min(r.right, right), min(r.bottom, bottom))
+                    if wb[2] - wb[0] > 50 and wb[3] - wb[1] > 50:
+                        h2 = []
+                        for i in range(2):
+                            img = ImageGrab.grab(bbox=wb)
+                            small = img.convert("RGB").resize((160, 90))
+                            h2.append(hashlib.md5(small.tobytes()).hexdigest())
+                            if i < 1:
+                                time.sleep(interval)
+                        if len(set(h2)) > 1:
+                            return True
+            except Exception:
+                pass
+        return False
+    except Exception as e:
+        log("渲染健康检查异常: %r" % (e,))
+        return True
+
+
+def check_screen_rendering(win):
+    """
+    保证 ChatGPT 窗口所在屏幕在正常渲染。
+    若窗口所在屏幕画面冻结（混合显卡常见），把窗口迁移到正在渲染的屏幕。
+    返回 True 表示发生了迁移。
+    """
+    import ctypes as _ct
+    from ctypes import wintypes as _wt
+    u = _ct.windll.user32
+    mons = online_monitors()
+    if len(mons) < 2:
+        return False  # 单屏无从选择
+    try:
+        hwnd = int(win.handle)
+        r = _wt.RECT()
+        if not u.GetWindowRect(hwnd, _ct.byref(r)):
+            return False
+        cx, cy = (r.left + r.right) // 2, (r.top + r.bottom) // 2
+        # 找到窗口当前所在的那块屏
+        cur = None
+        for m in mons:
+            if m[0] <= cx <= m[2] and m[1] <= cy <= m[3]:
+                cur = m
+                break
+        if cur is None:
+            return False
+        if screen_is_rendering(cur, hwnd):
+            return False
+        # 当前屏冻结 -> 找一块在渲染的屏
+        healthy = [m for m in mons if m != cur and screen_is_rendering(m, hwnd)]
+        if not healthy:
+            log("警告：所有屏幕画面都冻结，无法迁移（可能是系统休眠或显卡切换）")
+            return False
+        tgt = max(healthy, key=lambda m: (m[2] - m[0]) * (m[3] - m[1]))
+        nw = min(int(win.rectangle().width()), int((tgt[2] - tgt[0]) * 0.8))
+        nh = min(int(win.rectangle().height()), int((tgt[3] - tgt[1]) * 0.85))
+        nx = tgt[0] + ((tgt[2] - tgt[0]) - nw) // 2
+        ny = tgt[1] + ((tgt[3] - tgt[1]) - nh) // 2
+        u.ShowWindow(hwnd, 9)
+        u.MoveWindow(hwnd, nx, ny, nw, nh, True)
+        log("窗口所在屏幕画面已冻结（混合显卡/休眠），已迁移到正常渲染的屏幕 (%d,%d)"
+            % (nx, ny))
+        return True
+    except Exception as e:
+        log("屏幕渲染检查异常: %r" % (e,))
+        return False
+
+
 def scan_nodes(win, max_depth=40):
     res = []
 
@@ -958,6 +1073,7 @@ def main():
     paused_last_state = None
     busy_since = None
     last_monitors = online_monitors()
+    next_render_check = time.time() + 60.0
 
     while True:
         heartbeat()
@@ -973,6 +1089,14 @@ def main():
             if alt is not None:
                 win = alt
         check_display_topology(win)
+
+        # --- 屏幕渲染健康巡检（低频，每 60 秒一次）---
+        # 混合显卡笔记本上，副屏可能冻结不刷新：进程活着、UIA 能读，
+        # 但用户看不见界面、ChatGPT 也不出回复。此时把窗口迁到在渲染的屏幕。
+        if time.time() >= next_render_check:
+            next_render_check = time.time() + 60.0
+            if check_screen_rendering(win):
+                stable_count = 0
         if os.path.exists(CONFIG["stop_file"]):
             log("检测到停止标记，退出。共发送 %d 轮。" % turns)
             return 0
