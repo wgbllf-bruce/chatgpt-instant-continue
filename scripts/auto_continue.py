@@ -500,7 +500,7 @@ def check_screen_rendering(win):
         # 当前屏冻结 -> 找一块在渲染的屏
         healthy = [m for m in mons if m != cur and screen_is_rendering(m, hwnd)]
         if not healthy:
-            log("警告：所有屏幕画面都冻结，无法迁移（可能是系统休眠或显卡切换）")
+            # 无人操作时整屏像素本来就不变，属正常，不刷警告日志。
             return False
         tgt = max(healthy, key=lambda m: (m[2] - m[0]) * (m[3] - m[1]))
         nw = min(int(win.rectangle().width()), int((tgt[2] - tgt[0]) * 0.8))
@@ -854,6 +854,50 @@ def navigate_to_target(win, keyword, good_name=None):
         if CONFIG["restore_mouse"]:
             time.sleep(0.2)
             restore()
+    return False
+
+
+def title_matches_target(title, target):
+    """
+    判断当前会话标题是否属于目标会话。
+
+    严格守原会话，但要容忍两种「合法变化」：
+      1) 用户给会话改名（新名字）→ 不算脱离，因为还是同一个会话；
+         但这种我们无法从标题区分，只能靠「目标会话锚点」辅助。
+      2) ChatGPT 生成中会用临时标题（去掉 -序号），生成完恢复 → 算同一会话。
+
+    判定：
+      - 标题含 target（含序号）→ 匹配
+      - target 去掉末尾序号后的主体名出现在标题里，且标题不含「别的序号」→ 视为
+        生成中的临时标题，匹配
+      - 否则不匹配
+    """
+    import re
+    t = (title or "").strip()
+    g = (target or "").strip()
+    if not g:
+        return True
+    if g in t:
+        return True
+    # 主体名（去掉 -N）：规划升学就业程序-6 -> 规划升学就业程序
+    body = re.sub(r"[-－]\s*\d+\s*$", "", g).strip()
+    # 标题里若含有「其他序号」，说明是别的会话，绝不算匹配
+    other_seq = re.findall(r"[-－]\s*(\d+)\s*$", t)
+    if other_seq:
+        return False
+    if body and body in t:
+        return True   # 含完整主体名，生成中的临时标题
+    # 放宽：ChatGPT 生成时的临时标题常简化（如「继续推进升学就业程序」
+    # 比「规划升学就业程序」少了「规划」二字）。做法：把主体名按常见修饰词
+    # 切分，只要标题含有其中一段 ≥4 字的核心词，就视为同一会话。
+    # 取主体名的后缀核心（去掉「规划」「推进」等前缀修饰）。
+    import re as _re
+    for part in _re.split(r"[【】\s·、，,]+", body):
+        if len(part) >= 4 and part in t:
+            return True
+    # 再退一步：取主体名后 6 字（典型的独特核心，如「升学就业程序」）
+    if len(body) >= 6 and body[-6:] in t:
+        return True
     return False
 
 
@@ -1364,7 +1408,7 @@ def main():
         title = st["conv_title"]
         target = CONFIG["target_conversation"].strip()
         if target:
-            if not title or target not in title:
+            if not title or not title_matches_target(title, target):
                 off_target_streak += 1
                 if off_target_streak < CONFIG["off_target_debounce"]:
                     time.sleep(CONFIG["poll_interval"])
