@@ -568,6 +568,16 @@ def looks_like_ai_draft(text):
     t = (text or "").strip()
     if not t:
         return False
+    # ★ 精确规则：内容与脚本自己要发的消息完全一致 —— 必然是脚本残留。
+    #   之前只靠特征标记识别，导致「继续」这种短消息被误当作用户输入保护起来，
+    #   导致输入框残留「继续」时看护永远卡住不发送。
+    msg = (CONFIG.get("message") or "").strip()
+    if msg:
+        if t == msg:
+            return True
+        # 重试残留可能出现「继续继续继续」这类重复拼接，也算脚本残留
+        if len(msg) >= 2 and len(t) <= len(msg) * 4 and set(t) <= set(msg):
+            return True
     # 用户输入通常较短；AI 回执往往较长且带技术特征
     hits = sum(1 for m in _AI_DRAFT_MARKERS if m in t)
     if hits >= 2:
