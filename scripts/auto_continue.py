@@ -600,8 +600,11 @@ def looks_like_ai_draft(text):
     if msg:
         if t == msg:
             return True
-        # 重试残留可能出现「继续继续继续」这类重复拼接，也算脚本残留
-        if len(msg) >= 2 and len(t) <= len(msg) * 4 and set(t) <= set(msg):
+        # 重试残留可能出现「继续继续继续」这类重复拼接（可能夹空格/换行），
+        # 去掉所有空白后再比对，只要字符都来自消息本身就算脚本残留。
+        compact = "".join(t.split())
+        mcompact = "".join(msg.split())
+        if mcompact and len(compact) <= len(mcompact) * 4 and set(compact) <= set(mcompact):
             return True
     # 用户输入通常较短；AI 回执往往较长且带技术特征
     hits = sum(1 for m in _AI_DRAFT_MARKERS if m in t)
@@ -920,14 +923,24 @@ def parse_sessions():
 
 
 def switch_to_session(win, target):
-    """切换到目标会话（点侧边栏条目），返回是否成功"""
+    """切换到目标会话（点侧边栏条目），返回是否成功。
+    点完会等待并确认标题真的切过来了，避免返回时仍是旧会话。"""
     if not target:
         return True
     try:
         res = navigate_to_target(win, target, None)
-        if res:
-            time.sleep(1.2)
-            return True
+        if not res:
+            return False
+        # 等待并确认切换生效（最多 4 秒）
+        for _ in range(8):
+            time.sleep(0.5)
+            try:
+                cur = analyze(scan_nodes(win)).get("conv_title", "") or ""
+            except Exception:
+                cur = ""
+            if title_matches_target(cur, target):
+                return True
+        return False
     except Exception as e:
         log("切换会话异常: %r" % (e,))
     return False
@@ -1517,6 +1530,28 @@ def main():
         st = analyze(nodes)
         heartbeat()
 
+        # ★ 多会话关键修正：确认扫描到的确实是当前槽的目标会话。
+        #   切换会话有延迟，若此时读到的还是上一个会话的状态，
+        #   就会把「上一会话的 BUSY/IDLE」误当成当前会话的状态
+        #   （实测导致 BUSY 超时计时被清零、超时打断从未触发）。
+        #   不一致就再等一轮，绝不拿别的会话的状态做判断。
+        if multi:
+            _tgt = cfg["target"]
+            _cur = st.get("conv_title") or ""
+            if _tgt and not title_matches_target(_cur, _tgt):
+                time.sleep(0.8)
+                try:
+                    nodes = scan_nodes(win)
+                except Exception:
+                    nodes = []
+                st = analyze(nodes)
+                _cur = st.get("conv_title") or ""
+                if _tgt and not title_matches_target(_cur, _tgt):
+                    # 还没切过来，本轮跳过这个槽，轮到下一个
+                    _advance()
+                    time.sleep(1.0)
+                    continue
+
         # --- 兜底：读不到输入框（可能抓到辅助窗口或界面正在切换），
         #     重新挑一个主窗口再试 ---
         if st["edit"] is None:
@@ -1664,7 +1699,8 @@ def main():
                 log("[%s] BUSY 持续 %.1f 分钟，疑似生成卡死，尝试点「停止生成」打断"
                     % (cur_key if multi else "会话", (now - busy_since) / 60.0))
                 if stop_generation(win):
-                    log("已点「停止生成」，等待回归 IDLE 后继续")
+                    log("[%s] 已点「停止生成」，等待回归 IDLE 后继续"
+                        % (cur_key if multi else "会话"))
                     busy_since = None
                 else:
                     # 没点到就再等一小段重试，避免每轮狂点
@@ -1675,7 +1711,17 @@ def main():
                 continue
             time.sleep(CONFIG["poll_interval"])
             continue
-        busy_since = None
+        # ★ 注意：这里不能无条件清空 busy_since。
+        #   多会话轮转时，切换会话的中间过程会被读成「不是 BUSY」，
+        #   若在此清零，该会话的 BUSY 计时永远达不到阈值，
+        #   超时打断功能形同虚设（实测「BUSY 持续」从未触发）。
+        #   改为：只有当本会话确实处于 IDLE 且已发过一轮，才算真正结束。
+        if not multi:
+            busy_since = None
+        elif busy_since is not None and st["has_send"] and not st["has_stop"]:
+            # IDLE 且有发送按钮 —— 真的空闲了，但要先确认输入框已消费干净
+            if not st["edit_value"]:
+                busy_since = None
 
         if st["edit_value"]:
             # 输入框有内容：先判断是「用户在打字」还是「AI 残留草稿」
