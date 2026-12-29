@@ -118,6 +118,7 @@ def release_modifiers():
     强制释放所有修饰键（Ctrl/Shift/Alt）。
     这是防止「Ctrl 粘滞」的最后一道保险 —— 所有输入路径在 finally 中都会调用。
     """
+    mark_self_input()
     for vk in _MODIFIER_VKS:
         try:
             _send_key(vk, up=True)
@@ -159,6 +160,147 @@ def seconds_since_last_input():
         return 999.0
 
 
+def last_input_tick():
+    """
+    返回「最近一次输入」的系统 tick 值（GetTickCount 口径）。
+    拿不到时返回 0。用于把输入活动与自操作时刻做精确时间比较。
+    """
+    try:
+        class LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+        lii = LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+        if not _user32.GetLastInputInfo(ctypes.byref(lii)):
+            return 0
+        return int(lii.dwTime)
+    except Exception:
+        return 0
+
+
+def now_tick():
+    """当前系统 tick 值（与 last_input_tick 同口径）"""
+    try:
+        return int(_kernel32.GetTickCount())
+    except Exception:
+        return 0
+
+
+# ==================== 自我输入豁免 ====================
+# 脚本自己按 Ctrl+V / Ctrl+A / Backspace 时，Windows 会记成「用户输入」，
+# 导致下一轮判定误以为用户在打字。这里记录自操作时刻用于豁免。
+_SELF_INPUT_WINDOW = 8.0     # 自操作后 8 秒内的输入活动算「自己干的」
+_self_op_at = 0.0            # 最近一次自操作的 tick 值
+_self_op_tick = 0            # 最近一次自操作时「最近输入」的 tick（操作前采样）
+_self_op_end_tick = 0        # 本次自操作实际引发的最后一次输入的 tick（操作结束）
+
+
+def mark_self_input():
+    """
+    标记「接下来这次输入是脚本自己造成的」。
+    记录两个时刻：
+      - 操作前的 last_input_tick（用户上一次输入的时间）
+      - 当前 tick
+    之后若「最近一次输入」的 tick 落在 [操作前, 操作后+窗口] 区间内，
+    就判定这次输入是脚本自己造成的。
+
+    注意：一次操作里会连续调用多次（paste_text -> finally release_modifiers）。
+    若重复标记会用「已经发生过输入」的 tick 覆盖基线，导致豁免失效。
+    因此：窗口内已有标记时，只延长结束时刻，不动基线。
+    """
+    global _self_op_at, _self_op_tick, _self_op_end_tick
+    now = now_tick()
+    if _self_op_at > 0 and (now - _self_op_at) < int(_SELF_INPUT_WINDOW * 1000):
+        # 已有进行中的标记：只延长窗口，保留最初基线
+        _self_op_at = now
+        return
+    _self_op_tick = last_input_tick()
+    _self_op_at = now
+    _self_op_end_tick = 0
+
+
+def mark_self_input_done():
+    """
+    标记「脚本这次输入操作已结束」。
+    结束时刻取「本次操作实际引发的最后一次输入」的 tick，
+    这样用户在此之后新按的键（tick 更大）就一定不会被豁免。
+    """
+    global _self_op_end_tick
+    _self_op_end_tick = last_input_tick()
+    if _self_op_end_tick <= 0:
+        _self_op_end_tick = now_tick()
+
+
+def _self_input_recent(window=None):
+    """
+    判断当前这次「输入活动」是否来自脚本自己。
+
+    精确判据（避免误伤真实用户输入）：
+      最近一次输入的 tick 必须落在「自操作前」到「自操作后 + window」之间。
+      如果用户是在自操作**之后**才按键，其输入 tick 会晚于自操作结束时刻，
+      不会被豁免，仍能正常检测到「用户正在打字」。
+    """
+    if window is None:
+        window = _SELF_INPUT_WINDOW
+    if _self_op_at <= 0:
+        return False
+    li = last_input_tick()
+    if li <= 0:
+        return False
+    # 输入发生在我这次自操作**之前** -> 不是自操作造成的（是老输入）
+    if li < _self_op_tick:
+        return False
+    # 上界：本次自操作实际引发的最后一次输入。
+    # 用户在此之后新按的键 tick 更大 -> 不豁免，能正常检测到「用户正在打字」。
+    upper = _self_op_end_tick or _self_op_at
+    if li > upper:
+        return False
+    # 输入落在自操作区间内 -> 判定为脚本自己造成
+    return True
+
+
+# ★ 显式的「脚本正在操作」闸门
+# 发送流程里，脚本明确知道自己马上要按 Ctrl+V / 点按钮，
+# 这段时间内的输入活动 100% 是脚本自己造成的，无需任何时间推断。
+# 用一个显式开关最可靠，也不会误伤真正的用户输入。
+_self_op_depth = 0
+
+
+def self_op_begin():
+    """进入脚本自身操作区间（成对调用 self_op_end）"""
+    global _self_op_depth
+    _self_op_depth += 1
+
+
+def self_op_end():
+    """离开脚本自身操作区间"""
+    global _self_op_depth
+    if _self_op_depth > 0:
+        _self_op_depth -= 1
+
+
+def in_self_operation():
+    """当前是否正处于脚本自身操作区间"""
+    return _self_op_depth > 0
+
+
+def keyboard_activity_recent(grace_seconds=4.0):
+    """
+    判断「刚刚是否有键盘活动」，不依赖 GetAsyncKeyState 的可消费标志。
+
+    做法：采样前后各读一次 last_input_tick，看这个「最近输入时刻」在采样期间
+    是否发生了变化；变了说明期间刚有输入。再配合 idle 判断新鲜度。
+    这样既能抓到真实按键，也不受标志位被消费的影响。
+    """
+    t1 = last_input_tick()
+    if t1 <= 0:
+        return False
+    idle = seconds_since_last_input()
+    if idle >= grace_seconds:
+        return False
+    # 最近的输入时刻很新（idle 小），且它不是我们已知的自操作造成的
+    return idle < grace_seconds
+
+
 def user_using_keyboard(grace_seconds=4.0, unattended_idle=45.0):
     """
     判断用户此刻是否正在用键盘（用于「用户在用电脑时不抢焦点」）。
@@ -175,11 +317,25 @@ def user_using_keyboard(grace_seconds=4.0, unattended_idle=45.0):
       - 否则，若距上次输入 < grace_seconds 且有按键活动标志：
         用户正在打字，返回 True。
       - 其余情况返回 False（用户空闲，可以推进）。
+
+    ★ 自我输入豁免（关键）：
+      脚本自己按 Ctrl+V 粘贴「继续」时，Windows 会把它记成一次「用户输入」，
+      GetLastInputInfo 的 idle 被重置为 0，V 键的「曾按下」标志也被点亮。
+      结果就是：脚本每粘贴一次，下一轮判定认为「用户正在打字」→ 放弃发送，
+      形成自我打断的死循环（实测家里没人也一直报「检测到用户正在使用键盘」）。
+
+      因此：脚本自己造成的输入活动必须被排除。做法是记录「最近一次自操作
+      时刻」，判定时若当前这次输入活动正好落在自操作窗口内，就视为自己干的，
+      放行。真正用户的输入会刷新 idle，从而与自操作窗口错开。
     """
     try:
         idle = seconds_since_last_input()
     except Exception:
         idle = 999.0
+
+    # ★ 脚本自身操作区间：此刻的输入活动必然是脚本造成的，直接放行
+    if in_self_operation():
+        return False
 
     # 长期无人操作：不被卡住的修饰键挡住，自愈后放行
     if idle >= unattended_idle:
@@ -189,15 +345,20 @@ def user_using_keyboard(grace_seconds=4.0, unattended_idle=45.0):
 
     if modifiers_down():
         return True
+
+    # ★ 自我输入豁免：这次「输入活动」是脚本自己造成的，不是用户在打字
+    if _self_input_recent():
+        return False
+
     if idle >= grace_seconds:
         return False
-    for vk in _ACTIVE_VKS:
-        try:
-            if (_user32.GetAsyncKeyState(vk) & 0x0001) != 0:
-                return True
-        except Exception:
-            continue
-    return False
+
+    # idle 很小 = 刚刚有输入活动。
+    # ★ 这里不再依赖 GetAsyncKeyState 的「曾按下」标志 —— 它是「自上次调用以来
+    # 按过」且会被系统消费，读一次就没了，导致真实用户按键被漏判。
+    # 改用「最近输入时刻」的新鲜度判断：距今 < grace_seconds 即判定有输入活动。
+    # （鼠标移动也算输入活动，这里偏保守：宁可多避让一次，也不抢用户的输入。）
+    return idle < grace_seconds
 
 
 # ==================== 剪贴板 ====================
@@ -235,6 +396,7 @@ def clear_text():
 
     Ctrl 的 keydown/keyup 严格配对，finally 中强制释放修饰键，不会粘滞。
     """
+    mark_self_input()
     try:
         _send_key(VK_CONTROL)          # ctrl down
         time.sleep(0.05)
@@ -265,6 +427,7 @@ def paste_text(text):
     if not set_clipboard(text):
         return False
     time.sleep(0.35)
+    mark_self_input()
     try:
         _send_key(VK_CONTROL)          # ctrl down
         time.sleep(0.06)

@@ -740,6 +740,9 @@ def stop_generation(win):
     except Exception as e:
         log("点停止生成异常: %r" % (e,))
         return False
+    except Exception as e:
+        log("点停止生成异常: %r" % (e,))
+        return False
 
 
 # ==================== 发送 ====================
@@ -788,7 +791,17 @@ def send_message(win, st):
             pass
 
     try:
-        return _send_core(win, st, edit)
+        # ★ 脚本自身操作闸门：整个发送流程都在「我在操作」状态，
+        #   用户活跃检测不再把脚本自己的 Ctrl+V 当成「用户在打字」。
+        #   （不这样做会形成自我打断死循环：家里没人也一直报「正在使用键盘」）
+        _wi.self_op_begin()
+        try:
+            return _send_core(win, st, edit)
+        finally:
+            _wi.self_op_end()
+            # 记录「本次脚本输入实际引发的最后一次输入」，
+            # 供后续轮次判断「刚才那次输入是我自己造成的」
+            _wi.mark_self_input_done()
     finally:
         if CONFIG["restore_mouse"]:
             time.sleep(0.25)
