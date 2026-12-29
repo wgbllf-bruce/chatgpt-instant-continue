@@ -89,6 +89,20 @@ CONFIG = {
     # 看护若一直等 BUSY 就永远不发下一轮。超过此秒数就点一次「停止生成」打断，
     # 让它回归 IDLE 后继续发「继续」。0 = 关闭。
     "busy_timeout": 1800.0,  # 30 分钟
+    # 会话长度上限自动换会话（在原有项目内新建，保证继承项目资料/资产/文件）
+    # 需要这两个配置：项目名（侧边栏里显示的名字）+ 会话标题前缀
+    # 命名规则：前缀 + 序号，序号从当前会话递增（如 -6 -> -7）
+    "handoff_project": "",          # 例：6.外公帮百宝箱
+    "handoff_title_prefix": "",     # 例：【锦程帮】规划升学就业程序-
+    "handoff_message": (
+        "继续推进【锦程帮】规划升学就业程序。上一个会话已达长度上限，"
+        "这是在同一项目内新建的接续会话，继承原有项目资料与文件。"
+        "接续档案与数据底稿在已上传文件中，请自行读取最新交接文档确认进度，"
+        "然后按既定优先级继续推进：茂名五校实际录取分数及注册名单、"
+        "江门三项目官方批复、湛江实际录取人数与注册人数、惠州原始录取名单、"
+        "中山/云浮/汕头官方录取结果。原则：不提前合并未经核验的数据，"
+        "不重复已验收采集。本条之后我会持续发送「继续」。"
+    ),
     "dry_run": False,
     # 无条件续推：True = 只要本轮结束就发「继续」，不再判断「是否需要人类决策」。
     # 仅在用户明确要求「不管什么就发继续」时开启。此时若 AI 在提问，它会自问自答
@@ -843,6 +857,120 @@ def navigate_to_target(win, keyword, good_name=None):
     return False
 
 
+def is_conversation_full(nodes):
+    """检测 ChatGPT 的「对话长度上限」提示（可能有多语言版本）"""
+    try:
+        texts = [nm for ct, nm, cls, el in nodes if ct == "Text" and nm.strip()]
+        joined = " ".join(texts)
+        for marker in ("已达到此对话的长度上限", "对话长度上限",
+                       "length limit", "hit the length limit",
+                       "message limit", "开始新聊天以继续"):
+            if marker in joined:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _current_seq(nodes):
+    """从侧边栏会话标题里解析当前最大序号（如 -6 => 6）"""
+    import re
+    prefix = CONFIG.get("handoff_title_prefix", "").strip()
+    seqs = []
+    for ct, nm, cls, el in nodes:
+        if not prefix or prefix in nm:
+            m = re.search(r"-\s*(\d+)\s*$", nm.strip())
+            if m:
+                seqs.append(int(m.group(1)))
+    return max(seqs) if seqs else 0
+
+
+def create_next_session_in_project(win, nodes):
+    """
+    会话超限时，在【原有项目内】新建接续会话：
+      1) 点侧边栏「在 <项目> 中开启新聊天」（保证继承项目资料/资产/文件）
+      2) 写入交接消息并发送（消息里让 ChatGPT 按 前缀+序号 命名）
+      3) 记录新会话标题，供看护继续锁定
+
+    返回 (是否成功, 新会话标题)
+    """
+    project = CONFIG.get("handoff_project", "").strip()
+    prefix = CONFIG.get("handoff_title_prefix", "").strip()
+    if not project:
+        log("!! 会话超限但未配置 handoff_project，无法在原有项目内新建")
+        return False, None
+
+    # 1) 找「在 <project> 中开启新聊天」按钮
+    btn = None
+    for ct, name, cls, el in nodes:
+        if ct == "Button" and "开启新聊天" in name and project in name:
+            btn = el
+            break
+    if btn is None:
+        # 尝试模糊匹配（项目名可能被截断）
+        for ct, name, cls, el in nodes:
+            if ct == "Button" and "开启新聊天" in name:
+                key = project.split()[-1] if project.split() else project
+                if key in name:
+                    btn = el
+                    break
+    if btn is None:
+        log("!! 找不到「在 %s 中开启新聊天」按钮" % project)
+        return False, None
+
+    seq = _current_seq(nodes) + 1
+    target_name = "%s%d" % (prefix, seq) if prefix else ""
+    log("会话已达上限：在原有项目 %r 内新建接续会话（目标 %s）"
+        % (project, target_name or "自动命名"))
+
+    _wi.self_op_begin()
+    try:
+        btn.click_input()
+        time.sleep(3.0)
+
+        # 2) 重新扫描，找输入框
+        nodes2 = scan_nodes(win)
+        st2 = analyze(nodes2)
+        edit = st2["edit"]
+        if edit is None:
+            log("!! 新建会话后找不到输入框")
+            return False, None
+
+        # 3) 写交接消息（含命名指令）
+        msg = CONFIG.get("handoff_message", "继续")
+        if target_name:
+            msg = "请将会话命名为「%s」。\n" % target_name + msg
+        click_element(edit)
+        time.sleep(0.3)
+        ac_clear = clear_input(edit)
+        paste_text(msg)
+        time.sleep(1.0)
+
+        # 4) 点发送
+        nodes3 = scan_nodes(win)
+        send_btn = None
+        for ct, name, cls, el in nodes3:
+            if ct == "Button" and ("发送" in name or "send" in name.lower()):
+                send_btn = el
+                break
+        if send_btn is None:
+            log("!! 新建会话后找不到发送按钮")
+            return False, None
+        click_element(send_btn)
+        time.sleep(3.0)
+
+        st3 = analyze(scan_nodes(win))
+        new_title = st3["conv_title"] or ""
+        log("已在新会话发送交接消息：%r" % new_title[:60])
+        return True, new_title
+    except Exception as e:
+        log("新建接续会话异常: %r" % (e,))
+        return False, None
+    finally:
+        _wi.self_op_end()
+        _wi.mark_self_input_done()
+
+
 def stop_generation(win):
     """点「停止生成」按钮，打断卡死的 BUSY 轮次。返回是否点到。"""
     try:
@@ -1200,6 +1328,38 @@ def main():
             log("用户已空闲，恢复看护")
             user_busy_logged = False
 
+        # --- 会话长度上限：在原有项目内自动新建接续会话 ---
+        # 超限提示在虚拟滚动区，可能不在当前视口；用 UIA 全文+滚动搜索。
+        if CONFIG.get("handoff_project"):
+            try:
+                # 超限提示在虚拟滚动区，需先点「滚动到底部」让它进入视口
+                cur_nodes = scan_nodes(win, max_depth=60)
+                for ct, nm, cls, el in cur_nodes:
+                    if ct == "Button" and nm == "滚动到底部":
+                        try:
+                            el.click_input()
+                            time.sleep(0.8)
+                        except Exception:
+                            pass
+                        break
+                full = scan_nodes(win, max_depth=60)
+                if is_conversation_full(full):
+                    log("检测到会话已达长度上限，准备在原有项目内新建接续会话")
+                    ok, new_title = create_next_session_in_project(win, full)
+                    if ok:
+                        # 重置状态，让看护锁定新会话继续推进
+                        expected_title = None
+                        title_votes = {}
+                        stable_count = 0
+                        last_reply = ""
+                        good_item = None
+                        time.sleep(CONFIG["poll_interval"])
+                        continue
+                    else:
+                        log("新建接续会话失败，本轮跳过（稍后重试）")
+            except Exception as e:
+                log("超限检测异常: %r" % (e,))
+
         # --- 会话守卫 ---
         title = st["conv_title"]
         target = CONFIG["target_conversation"].strip()
@@ -1336,6 +1496,10 @@ def apply_cli():
     p.add_argument("--settle", type=float, default=None)
     p.add_argument("--max-turns", type=int, default=None)
     p.add_argument("--max-minutes", type=float, default=None)
+    p.add_argument("--handoff-project", default=None,
+                   help="会话超限时在哪个项目内新建（保证继承项目资料），如：6.外公帮百宝箱")
+    p.add_argument("--handoff-prefix", default=None,
+                   help="新会话标题前缀，序号自动递增，如：【锦程帮】规划升学就业程序-")
     p.add_argument("--busy-timeout", type=float, default=None,
                    help="BUSY 超过此秒数点停止打断卡死轮次，0=关闭，默认 1800")
     p.add_argument("--window", default=None, help="窗口标题关键字，默认 ChatGPT")
@@ -1358,6 +1522,10 @@ def apply_cli():
         CONFIG["cooldown_after_send"] = a.cooldown
     if a.settle is not None:
         CONFIG["settle_after_done"] = a.settle
+    if a.handoff_project is not None:
+        CONFIG["handoff_project"] = a.handoff_project
+    if a.handoff_prefix is not None:
+        CONFIG["handoff_title_prefix"] = a.handoff_prefix
     if a.busy_timeout is not None:
         CONFIG["busy_timeout"] = a.busy_timeout
     if a.max_turns is not None:

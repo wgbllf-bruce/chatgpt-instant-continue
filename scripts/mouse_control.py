@@ -80,7 +80,10 @@ def describe():
 
     # 优先读注册表里的真实配置（计划任务启动的 worker 从这里取），
     # 避免 status 拿到调用者旧的环境变量快照而显示过期的目标会话
-    target = _registry_env("CICC_TARGET") or os.environ.get("CICC_TARGET")
+    # 注册表是配置的权威来源；空字符串表示「锁定当前会话」，是有效值，
+    # 不能再 fallback 到调用者可能过期的环境变量快照。
+    reg = _registry_env("CICC_TARGET")
+    target = reg if reg is not None else os.environ.get("CICC_TARGET")
     lines.append("目标会话：%s" % (target or "未指定"))
     return "\n".join(lines)
 

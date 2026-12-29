@@ -41,6 +41,9 @@ MAX_MINUTES = os.environ.get("CICC_MAX_MINUTES", "0")
 FORCE = os.environ.get("CICC_FORCE", "0")
 # BUSY 超时（秒）：ChatGPT 卡在「正在思考」超过此秒数就点停止打断，0=关闭
 BUSY_TIMEOUT = os.environ.get("CICC_BUSY_TIMEOUT", "1800")
+# 会话超限自动换会话：项目名 + 标题前缀（只变序号，继承项目资料）
+HANDOFF_PROJECT = os.environ.get("CICC_HANDOFF_PROJECT", "")
+HANDOFF_PREFIX = os.environ.get("CICC_HANDOFF_PREFIX", "")
 
 
 def w(msg):
@@ -68,6 +71,10 @@ def main():
         args += ["--target", TARGET]
     if FORCE == "1":
         args += ["--force"]
+    if HANDOFF_PROJECT:
+        args += ["--handoff-project", HANDOFF_PROJECT]
+    if HANDOFF_PREFIX:
+        args += ["--handoff-prefix", HANDOFF_PREFIX]
 
     restarts = 0
     while True:
