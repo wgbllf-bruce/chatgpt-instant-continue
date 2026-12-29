@@ -1396,8 +1396,21 @@ def main():
                         time.sleep(CONFIG["poll_interval"])
                         continue
                 elif title != expected_title:
-                    log("会话已切换 (%r -> %r)，为避免误操作，退出。" % (expected_title, title))
-                    return 0
+                    # 「当前会话」模式（未指定 CICC_TARGET）：标题变化通常是
+                    # 用户手动改名，或 ChatGPT 在首条回复后自动重命名 —— 仍是
+                    # 同一个会话，不能退出。改用投票确认新标题后重新锁定。
+                    # 只有连续多次稳定出现新标题才认，避免 UIA 抖动误判。
+                    title_votes[title] = title_votes.get(title, 0) + 1
+                    if title_votes.get(title, 0) >= 3:
+                        log("会话标题已更新 (%r -> %r)，已重新锁定当前会话"
+                            % (expected_title, title))
+                        expected_title = title
+                        title_votes = {}
+                        stable_count = 0
+                        last_reply = ""   # 标题变了，回复基线重置
+                    else:
+                        time.sleep(CONFIG["poll_interval"])
+                        continue
             elif expected_title is None:
                 time.sleep(CONFIG["poll_interval"])
                 continue
