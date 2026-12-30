@@ -301,6 +301,11 @@ def keyboard_activity_recent(grace_seconds=4.0):
     return idle < grace_seconds
 
 
+_STUCK_MODIFIER_SEC = 6.0   # 修饰键持续按住超过此秒数视为卡键，强制释放
+_stuck_last_key = None
+_stuck_since = 0.0
+
+
 def user_using_keyboard(grace_seconds=4.0, unattended_idle=45.0):
     """
     判断用户此刻是否正在用键盘（用于「用户在用电脑时不抢焦点」）。
@@ -344,7 +349,27 @@ def user_using_keyboard(grace_seconds=4.0, unattended_idle=45.0):
         return False
 
     if modifiers_down():
+        # ★ 卡键自愈：修饰键（尤其 CTRL）可能因远程桌面切换/输入法残留而
+        # 「卡住」在按下状态，且外部鼠标移动会持续刷新 idle，使
+        # unattended_idle=45 永远达不到。若同一组修饰键持续按住超过
+        # _STUCK_MODIFIER_SEC 秒，判定为卡键：强制释放并放行，不再静默。
+        now = time.monotonic()
+        key = tuple(sorted(modifiers_down()))
+        if key != _stuck_last_key:
+            _stuck_last_key = key
+            _stuck_since = now
+        elif (now - _stuck_since) >= _STUCK_MODIFIER_SEC:
+            log_fn = globals().get("_log")
+            if log_fn:
+                log_fn("检测到修饰键持续卡住 %s 超过 %.0f 秒，强制释放并放行"
+                       % (key, _STUCK_MODIFIER_SEC))
+            release_modifiers()
+            _stuck_last_key = None
+            _stuck_since = 0.0
+            return False
         return True
+    _stuck_last_key = None
+    _stuck_since = 0.0
 
     # ★ 自我输入豁免：这次「输入活动」是脚本自己造成的，不是用户在打字
     if _self_input_recent():
@@ -353,12 +378,22 @@ def user_using_keyboard(grace_seconds=4.0, unattended_idle=45.0):
     if idle >= grace_seconds:
         return False
 
-    # idle 很小 = 刚刚有输入活动。
-    # ★ 这里不再依赖 GetAsyncKeyState 的「曾按下」标志 —— 它是「自上次调用以来
-    # 按过」且会被系统消费，读一次就没了，导致真实用户按键被漏判。
-    # 改用「最近输入时刻」的新鲜度判断：距今 < grace_seconds 即判定有输入活动。
-    # （鼠标移动也算输入活动，这里偏保守：宁可多避让一次，也不抢用户的输入。）
-    return idle < grace_seconds
+    # ★ 关键修正（v2.0）：idle 很小可能是**鼠标移动**造成的，而非键盘打字。
+    #   实测外部有高频鼠标移动（远程同步/触控板抖动），每 ~0.8s 刷新一次
+    #   GetLastInputInfo，使 idle 恒为 0；若只凭 idle 判断，看护会永远误判
+    #   「用户正在打字」而静默，即使家里没人也一动不动。
+    #   因此这里必须区分「键盘活动」和「纯鼠标移动」：
+    #     - 按住位 0x8000：某键正被按住（不被系统消费，可靠）-> 用户在用键盘
+    #     - 曾按下位 0x0001：自上次调用以来敲过键（真实打字会持续产生）
+    #   若两者都无 -> 即使 idle=0 也是纯鼠标移动，放行。
+    for vk in _ACTIVE_VKS:
+        try:
+            st = _user32.GetAsyncKeyState(vk)
+            if (st & 0x8000) or (st & 0x0001):
+                return True
+        except Exception:
+            continue
+    return False
 
 
 # ==================== 剪贴板 ====================

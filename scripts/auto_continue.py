@@ -69,6 +69,10 @@ CONFIG = {
     "message": "继续",
     "target_conversation": "",
     "poll_interval": 2.0,
+    # 专注模式：忽略「用户正在用键盘」的避让（用于老板明确要求自动推进、
+    # 人不在电脑前 / 有远程同步等外部键鼠噪音干扰的场景）。
+    # 仍保护「输入框有非脚本内容时不覆盖」，只是不因键鼠活动而静默。
+    "ignore_user_input": False,
     "stable_samples": 3,
     "cooldown_after_send": 10.0,
     "settle_after_done": 3.0,
@@ -151,6 +155,9 @@ def log(msg):
                 f.write(line + "\n")
         except Exception:
             pass
+
+
+_wi._log = log   # 让 win_input 的卡键自愈能写日志
 
 
 # ==================== 输入层封装 ====================
@@ -638,7 +645,15 @@ def analyze(nodes):
     for ct, name, _cls, el in nodes:
         low = name.lower()
         if ct == "Button":
-            if "停止" in name or "stop" in low:
+            # ★ 只把「停止生成」类按钮算 has_stop。
+            #   侧边栏会话名可能含「停止」二字（如老板建的「停止鼠标控制」会话），
+            #   若笼统用 "停止" in name 会误判成正在生成 -> 看护永远不发消息。
+            #   停止生成按钮是发送区的精确名称：「停止」/「Stop generating」/「停止生成」。
+            stop_names = ("停止", "stop generating", "stop response", "停止生成")
+            is_stop = (name.strip() in ("停止", "停止生成")
+                       or "stop generating" in low
+                       or "stop response" in low)
+            if is_stop and "鼠标" not in name and "控制" not in name:
                 has_stop = True
             elif "发送" in name or "send" in low:
                 has_send = True
@@ -1117,7 +1132,8 @@ def stop_generation(win):
         nodes = scan_nodes(win)
         btn = None
         for ct, name, _cls, el in nodes:
-            if ct == "Button" and ("停止" in name or "stop" in name.lower()):
+            if (ct == "Button" and ("停止" in name or "stop" in name.lower())
+                    and "鼠标" not in name and "控制" not in name):
                 btn = el
                 break
         if btn is None:
@@ -1228,7 +1244,7 @@ def _send_core(win, st, edit):
     cur = (uia_get_value(edit) or "").strip()
     if cur:
         # 用户此刻在用键盘 → 一定是在打字，绝不覆盖
-        if user_using_keyboard():
+        if not CONFIG.get("ignore_user_input") and user_using_keyboard():
             log("  用户正在使用键盘且输入框有内容(%r)，本轮放弃（不抢焦点）" % cur[:24])
             return False
         # 内容像 AI 上一轮留下的回执草稿 → 属于残留，可以安全清掉
@@ -1569,7 +1585,12 @@ def main():
                     pass
 
         # --- 用户活跃检测：用户用电脑时完全不动作 ---
-        if user_using_keyboard():
+        # 专注模式下跳过（老板明确要求自动推进 + 外部键鼠噪音干扰时）
+        if CONFIG.get("ignore_user_input"):
+            if user_busy_logged:
+                log("专注模式：忽略用户活跃避让，继续自动推进")
+                user_busy_logged = False
+        elif user_using_keyboard():
             if not user_busy_logged:
                 log("检测到用户正在使用键盘，看护进入静默等待（不抢焦点）")
                 user_busy_logged = True
@@ -1815,6 +1836,8 @@ def apply_cli():
     p.add_argument("--settle", type=float, default=None)
     p.add_argument("--max-turns", type=int, default=None)
     p.add_argument("--max-minutes", type=float, default=None)
+    p.add_argument("--handoff-message", default=None,
+                   help="会话超限时发给新会话的交接消息（继承记忆要求/规范/成果）")
     p.add_argument("--sessions", default=None,
                    help="多会话配置 JSON：{\"标识\":{\"target\":\"标题\","
                         "\"project\":\"项目名\",\"prefix\":\"前缀-\"}}")
@@ -1827,6 +1850,8 @@ def apply_cli():
     p.add_argument("--window", default=None, help="窗口标题关键字，默认 ChatGPT")
     p.add_argument("--no-restore-mouse", action="store_true", help="不还原鼠标/剪贴板（调试用）")
     p.add_argument("--dry-run", action="store_true", help="只检测不发送")
+    p.add_argument("--ignore-user-input", action="store_true",
+                   help="专注模式：忽略「用户正在用键盘」的避让（人不在电脑前/外部键鼠噪音时使用）")
     p.add_argument("--force", action="store_true",
                    help="无条件续推：本轮结束就发「继续」，不判断是否需要人类决策。"
                         "仅在用户明确要求「不管什么就发继续」时使用")
@@ -1850,6 +1875,8 @@ def apply_cli():
         CONFIG["handoff_project"] = a.handoff_project
     if a.handoff_prefix is not None:
         CONFIG["handoff_title_prefix"] = a.handoff_prefix
+    if a.handoff_message is not None:
+        CONFIG["handoff_message"] = a.handoff_message
     if a.busy_timeout is not None:
         CONFIG["busy_timeout"] = a.busy_timeout
     if a.max_turns is not None:
@@ -1864,6 +1891,8 @@ def apply_cli():
         CONFIG["dry_run"] = True
     if a.force:
         CONFIG["force_continue"] = True
+    if a.ignore_user_input:
+        CONFIG["ignore_user_input"] = True
 
 
 if __name__ == "__main__":

@@ -44,6 +44,7 @@ BUSY_TIMEOUT = os.environ.get("CICC_BUSY_TIMEOUT", "1800")
 # 会话超限自动换会话：项目名 + 标题前缀（只变序号，继承项目资料）
 HANDOFF_PROJECT = os.environ.get("CICC_HANDOFF_PROJECT", "")
 HANDOFF_PREFIX = os.environ.get("CICC_HANDOFF_PREFIX", "")
+HANDOFF_MESSAGE = os.environ.get("CICC_HANDOFF_MESSAGE", "")
 # 多会话配置（JSON）：一个看护进程轮流管理多个会话
 SESSIONS = os.environ.get("CICC_SESSIONS", "")
 
@@ -73,10 +74,14 @@ def main():
         args += ["--target", TARGET]
     if FORCE == "1":
         args += ["--force"]
+    if os.environ.get("CICC_IGNORE_USER_INPUT", "") == "1":
+        args += ["--ignore-user-input"]
     if HANDOFF_PROJECT:
         args += ["--handoff-project", HANDOFF_PROJECT]
     if HANDOFF_PREFIX:
         args += ["--handoff-prefix", HANDOFF_PREFIX]
+    if HANDOFF_MESSAGE:
+        args += ["--handoff-message", HANDOFF_MESSAGE]
     if SESSIONS:
         args += ["--sessions", SESSIONS]
 
