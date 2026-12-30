@@ -1111,6 +1111,9 @@ def create_next_session_in_project(win, nodes, project=None, prefix=None,
         if send_btn is None:
             log("!! 新建会话后找不到发送按钮")
             return False, None
+        if os.path.exists(CONFIG["pause_file"]):
+            log("!! 交接发送前检测到 PAUSE，放弃发送（不碰鼠标键盘）")
+            return False, None
         click_element(send_btn)
         time.sleep(3.0)
 
@@ -1162,6 +1165,11 @@ def send_message(win, st):
     """
     edit = st["edit"]
     if edit is None:
+        return False
+    # ★ 最后一道拦截：进入实际点击/粘贴前再查一次 PAUSE，
+    #   避免「暂停指令恰好落在判定与动手之间」时仍抢发一次。
+    if os.path.exists(CONFIG["pause_file"]):
+        log("  send_message 入口检测到 PAUSE，放弃本轮（不碰鼠标键盘）")
         return False
 
     saved_pos = saved_fg = saved_clip = None
@@ -1307,6 +1315,15 @@ def _send_core(win, st, edit):
         time.sleep(0.5)
     if btn is None:
         log("  找不到发送按钮（重试4次仍无），放弃")
+        return False
+    # ★ 真正点发送前的最后一道闸门：若此刻已暂停，清空输入框并放弃，
+    #   保证「点了暂停就绝不会再把消息发出去」。
+    if os.path.exists(CONFIG["pause_file"]):
+        log("  点击发送前检测到 PAUSE，清空输入框并放弃（不发送）")
+        try:
+            clear_input(edit)
+        except Exception:
+            pass
         return False
     try:
         click_element(btn)

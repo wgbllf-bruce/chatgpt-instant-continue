@@ -59,6 +59,35 @@ def w(msg):
         pass
 
 
+def ensure_panel():
+    """
+    保证控制面板 GUI 常驻。老板通过面板的暂停/继续按钮控制看护；
+    若面板意外退出，这里用脱离进程组的方式重新拉起，避免「面板死了但
+    看护还在跑，点暂停没反应」的老毛病。
+    """
+    try:
+        import psutil
+        for p in psutil.process_iter(["name", "cmdline"]):
+            cl = " ".join(p.info.get("cmdline") or [])
+            if "control_panel.py" in cl and (p.info.get("name") or "").lower().startswith("python"):
+                return  # 面板还活着
+    except Exception:
+        pass
+    panel = os.path.join(BASE, "control_panel.py")
+    if not os.path.exists(panel):
+        return
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | \
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | \
+                getattr(subprocess, "DETACHED_PROCESS", 0)
+        subprocess.Popen([PYW, panel], cwd=BASE, creationflags=flags,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True)
+        w("控制面板未运行，已重新拉起")
+    except Exception as e:
+        w("拉起控制面板失败: %s" % e)
+
+
 def main():
     w("=" * 50)
     w("看护主管启动  python=%s" % PY)
@@ -109,6 +138,7 @@ def main():
                                      cwd=BASE,
                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             w("看护子进程已启动 pid=%s" % p.pid)
+            ensure_panel()
             # 不用 p.wait() 阻塞等待，改为轮询：
             #   - 进程自然退出 → 正常重启
             #   - 心跳超时     → 判定挂死，强杀后重启

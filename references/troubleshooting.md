@@ -720,4 +720,46 @@ UIA 对话区是**虚拟滚动**，只能读到当前视口。判断会话是否
 ### 实测
 - 修复 has_stop 误判后：`发送=True 停止=False`（IDLE）
 - 22:34:11 发出长授权消息、22:34:19 发送成功、22:34:37 转 BUSY
-- 目标会话 `3- 阿瓦隆&中国战旗部署上线`，项目 `创凡游戏开发实验室-未上线`（待老板确认归属）
+- 目标会话 `3- 阿瓦隆&中国战旗部署上线`，项目 `6.外公帮百宝箱`（已按老板确认改）
+
+---
+
+## 19. 控制面板暂停/继续失灵（老毛病根治，v2.1）
+
+### 老板反馈
+「检查控制面板灵不灵敏，不要暂停时还继续控制、继续时又不起作用，多测几轮」
+
+### 分层诊断（先分清底层 vs GUI）
+| 通道 | 测试结果 | 结论 |
+|---|---|---|
+| `mouse_control.py` 直接切 PAUSE 文件 | 5/5 OK | **底层 PAUSE 机制 100% 可靠** |
+| GUI 面板 cmd 通道（`control_panel.py --cmd`） | 时灵时不灵 | **故障在 GUI 面板** |
+
+### 三个真因
+**1. 面板进程反复退出 / 不常驻**
+计划任务只拉 `run_watchdog.py`，不拉 `control_panel.py`。面板靠手动 .bat 启动，
+或从终端 `&` 启动会随 shell 退出被杀 → 面板死了，点暂停没反应。
+修复：`run_watchdog.py` 新增 `ensure_panel()`，主管启动时用 detached 进程组
+拉起并保活面板（已存在则不重复拉）。
+
+**2. `_poll_cmd_files` 的 after 链会断**
+原来 `_run_cmd` 若抛异常，`self.root.after(300, self._poll_cmd_files)` 不执行 →
+面板虽活着但从此永不处理暂停/继续，cmd 文件堆积。
+修复：try/finally 保证 after 链永不断；cmd 按 mtime 排序逐个处理，避免
+pause/resume 连续指令乱序。
+
+**3. `_run_cmd`/`on_toggle` 用 UI 缓存判断状态，会反向切换**
+UI 状态与 PAUSE 文件不同步时，`pause` 指令反而触发 resume。
+修复：直接以 PAUSE/STOP 文件为准，调幂等的 `mc.pause()`/`mc.resume()`。
+
+### 发送竞态加固（暂停时绝不抢发）
+在 3 处真正点发送前加最后一道 PAUSE 闸门：
+- `send_message` 入口
+- `_send_core` 点击发送按钮前（命中则清空输入框并放弃）
+- `create_next_session_in_project` 交接发送前
+
+### 实测（多轮）
+- `mouse_control.py` 直接切换：5/5 OK
+- 面板 cmd 通道 pause/resume：5/5 OK，cmd 目录清空无堆积
+- 端到端：面板暂停 → 25 秒内 0 发送 → 面板恢复 → 完全接管
+- 三进程齐全：SUP + WORKER + PANEL（detached 保活）

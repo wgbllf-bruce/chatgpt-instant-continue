@@ -656,32 +656,60 @@ class Panel(object):
 
     # ---------- 命令文件轮询（跨进程控制通道）----------
     def _poll_cmd_files(self):
+        # ★ 用 try/finally 保证 after 链永不断裂：
+        #   以前若 _run_cmd 抛异常或列目录出错，这一行 after 就不会执行，
+        #   面板虽活着但从此不再处理任何暂停/继续指令（cmd 文件堆积）。
         try:
-            names = os.listdir(CMD_DIR)
+            try:
+                names = sorted(os.listdir(CMD_DIR))
+            except Exception:
+                names = []
+            # 按修改时间排序，保证 pause/resume 等连续指令按发出顺序执行，
+            # 不因目录遍历顺序错乱导致状态颠倒。
+            reqs = []
             for f in names:
                 if not f.endswith(".request"):
                     continue
-                name = f[:-len(".request")]
+                p = os.path.join(CMD_DIR, f)
                 try:
-                    os.remove(os.path.join(CMD_DIR, f))
+                    mt = os.path.getmtime(p)
                 except Exception:
-                    pass
+                    mt = 0
+                reqs.append((mt, f))
+            reqs.sort()
+            for _mt, f in reqs:
+                name = f[:-len(".request")]
+                p = os.path.join(CMD_DIR, f)
+                try:
+                    os.remove(p)
+                except Exception:
+                    continue  # 删不掉就不重复执行
                 if name in CMD_MAP:
-                    self._run_cmd(name)
-        except Exception:
-            pass
-        self.root.after(300, self._poll_cmd_files)
+                    try:
+                        self._run_cmd(name)
+                    except Exception as e:
+                        log("cmd %s 执行异常: %r" % (name, e))
+        except Exception as e:
+            log("_poll_cmd_files 异常: %r" % (e,))
+        finally:
+            self.root.after(300, self._poll_cmd_files)
 
     def _run_cmd(self, name):
-        """执行来自命令行的指令"""
+        """执行来自命令行的指令（直接以 PAUSE 文件为准，幂等，不看 UI 缓存）"""
         if name == "toggle":
             self.on_toggle()
         elif name == "pause":
-            if not mc.is_paused():
-                self.on_toggle()
+            # 直接调 mc.pause()，它内部以 PAUSE 文件为准且幂等；
+            # 以前用 on_toggle() 在 UI 状态与文件不同步时会反向切换。
+            text, err = mc.pause()
+            log("cmd pause -> %s" % text)
+            self._last_state = None
+            self._refresh()
         elif name == "resume":
-            if mc.is_paused():
-                self.on_toggle()
+            text, err = mc.resume()
+            log("cmd resume -> %s" % text)
+            self._last_state = None
+            self._refresh()
         elif name == "start":
             self.on_start()
         elif name == "stop":
@@ -692,8 +720,8 @@ class Panel(object):
             self.root.focus_force()
 
     def on_toggle(self):
-        state = self._current_state()
-        if state == "stopped":
+        # 以 STOP / PAUSE 文件为准，不看 UI 缓存（避免不同步时反向切换）
+        if mc.is_stopped():
             self.on_start()
             return
         text, err = mc.toggle()
