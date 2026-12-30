@@ -235,6 +235,72 @@ def uia_click(el, timeout=5.0):
     return ok
 
 
+def point_is_obscured(rect, owner_hwnd):
+    """
+    判断元素所在的屏幕坐标点，当前是否被别的窗口挡住。
+    物理点击（click_input）打在坐标上，若该点被更上层的窗口覆盖，
+    点击会落到那个窗口上 —— 表现为「消息没发出去」。
+    实测：ChatGPT 被 Edge 最大化盖住时，WindowFromPoint 返回 0，
+    物理点击完全打不到 ChatGPT；而 UIA invoke（逻辑调用）不受遮挡影响。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        cx = (rect.left + rect.right) // 2
+        cy = (rect.top + rect.bottom) // 2
+        p = POINT(cx, cy)
+        hit = u.WindowFromPoint(ctypes.byref(p))
+        if not hit:
+            return True   # 该坐标没有任何窗口 -> 一定点不到
+        # 命中窗口的根祖先与 ChatGPT 根窗口不同 -> 被别的窗口盖住
+        try:
+            root = u.GetAncestor(hit, 2)  # GA_ROOT
+        except Exception:
+            root = hit
+        if owner_hwnd and root and int(root) != int(owner_hwnd):
+            return True
+        return False
+    except Exception:
+        return False
+
+
+def uia_invoke(el, timeout=5.0):
+    """UIA invoke（逻辑调用），不受窗口遮挡影响"""
+    ok, _ = _uia_call(lambda: el.invoke(), timeout, "invoke 元素")
+    return ok
+
+
+def chatgpt_hwnd():
+    """按标题找 ChatGPT 主窗口的根句柄（用于遮挡判断）"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        kws = [k.lower() for k in CONFIG["window_keywords"]]
+        found = []
+        EP = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def cb(h, l):
+            n = u.GetWindowTextLengthW(h)
+            if n:
+                b = ctypes.create_unicode_buffer(n + 1)
+                u.GetWindowTextW(h, b, n + 1)
+                tl = (b.value or "").strip().lower()
+                if tl in kws:
+                    found.append(h)
+            return True
+
+        u.EnumWindows(EP(cb), 0)
+        return found[0] if found else 0
+    except Exception:
+        return 0
+
+
 def uia_children(el, timeout=5.0):
     ok, kids = _uia_call(lambda: el.children(), timeout, "遍历子节点")
     if not ok:
@@ -256,7 +322,7 @@ def clear_input(edit):
     绝不使用 UIA 的 set_edit_text（Chromium 上会永久阻塞）。
     """
     try:
-        click_element(edit)
+        click_element(edit, chatgpt_hwnd())
         time.sleep(0.25)
     except Exception:
         pass
@@ -283,12 +349,25 @@ def user_using_keyboard():
         return False
 
 
-def click_element(el):
+def click_element(el, owner_hwnd=0):
     """
     点击元素且尽量不惊动用户鼠标：
     先把指针瞬移到元素中心（SetCursorPos，不产生移动轨迹），
     再执行真实点击；调用方负责最后复位。
+
+    ★ 若元素所在坐标被别的窗口遮挡（老板开了别的软件盖住 ChatGPT），
+      物理点击会打到上层窗口去。此时改用 UIA invoke —— 逻辑调用，
+      不受遮挡影响（实测 ChatGPT 被 Edge 最大化盖住时 invoke 依然有效）。
     """
+    # 遮挡检测：坐标点被别的窗口覆盖 -> 直接走 invoke
+    try:
+        r = uia_rect(el)
+        if r is not None and owner_hwnd and point_is_obscured(r, owner_hwnd):
+            if uia_invoke(el):
+                return True
+            # invoke 失败再退回物理点击
+    except Exception:
+        pass
     try:
         r = uia_rect(el)
         if r is not None:
@@ -866,7 +945,7 @@ def navigate_to_target(win, keyword, good_name=None):
                 continue
             tried.add(name)
             try:
-                click_element(el)
+                click_element(el, chatgpt_hwnd())
             except Exception as e:
                 log("点击会话条目失败(%s): %s" % (name[:20], e))
                 continue
@@ -1095,7 +1174,7 @@ def create_next_session_in_project(win, nodes, project=None, prefix=None,
         msg = message
         if target_name:
             msg = "请将会话命名为「%s」。\n" % target_name + msg
-        click_element(edit)
+        click_element(edit, chatgpt_hwnd())
         time.sleep(0.3)
         ac_clear = clear_input(edit)
         paste_text(msg)
@@ -1114,7 +1193,7 @@ def create_next_session_in_project(win, nodes, project=None, prefix=None,
         if os.path.exists(CONFIG["pause_file"]):
             log("!! 交接发送前检测到 PAUSE，放弃发送（不碰鼠标键盘）")
             return False, None
-        click_element(send_btn)
+        click_element(send_btn, chatgpt_hwnd())
         time.sleep(3.0)
 
         st3 = analyze(scan_nodes(win))
@@ -1142,7 +1221,7 @@ def stop_generation(win):
         if btn is None:
             return False
         try:
-            click_element(btn)
+            click_element(btn, chatgpt_hwnd())
         except Exception:
             ok, _ = _uia_call(lambda: btn.invoke(), 3.0, "调用停止按钮")
             if not ok:
@@ -1240,8 +1319,10 @@ def _send_core(win, st, edit):
         pass
 
     # 1) 真实点击聚焦（Chromium 内部输入框只有真实点击才拿到活动焦点）
+    #    ★ 被别的窗口遮挡时，click_element 内部自动改用 UIA invoke（不受遮挡影响）
     try:
-        click_element(edit)
+        _own = int(getattr(win, "handle", 0) or 0) or chatgpt_hwnd()
+        click_element(edit, _own)
         time.sleep(0.5)
     except Exception:
         ok, _ = _uia_call(lambda: edit.set_focus(), 3.0, "聚焦输入框")
@@ -1275,7 +1356,7 @@ def _send_core(win, st, edit):
     ok = False
     for attempt in range(CONFIG["type_retries"]):
         try:
-            click_element(edit)
+            click_element(edit, chatgpt_hwnd())
             time.sleep(0.35)
             paste_text(CONFIG["message"])
             time.sleep(1.0)
@@ -1326,7 +1407,8 @@ def _send_core(win, st, edit):
             pass
         return False
     try:
-        click_element(btn)
+        _own = int(getattr(win, "handle", 0) or 0) or chatgpt_hwnd()
+        click_element(btn, _own)
     except Exception:
         ok, _ = _uia_call(lambda: btn.invoke(), 3.0, "调用发送按钮")
         if not ok:
