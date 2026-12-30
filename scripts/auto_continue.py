@@ -1384,19 +1384,48 @@ def _send_core(win, st, edit):
     # 只要进程声明了 DPI-aware，UIA 物理坐标与 SetCursorPos 就一致，
     # 窗口在哪个屏都能直接点中，无需挪动窗口。
     # 找按钮加短重试：粘贴后 UI 可能瞬时抖动一下按钮名，避免偶发误判放弃。
+    # 重试次数由 4 提到 10（每次 0.5 秒，共 5 秒）：实测按钮可能短暂消失更久。
     btn = None
-    for _try in range(4):
+    for _try in range(10):
         nodes = scan_nodes(win)
         for ct, name, _cls, el in nodes:
             if ct == "Button" and ("发送" in name or "send" in name.lower()):
+                # 排除「停止鼠标控制」这类侧边栏会话名
+                if "鼠标" in name or "控制" in name:
+                    continue
                 btn = el
                 break
         if btn is not None:
             break
         time.sleep(0.5)
     if btn is None:
-        log("  找不到发送按钮（重试4次仍无），放弃")
-        return False
+        # ★ 兜底：找不到「发送」按钮时直接按 Enter 发送。
+        #   ChatGPT 在输入框有内容时，发送区按钮可能短暂不叫「发送」
+        #   （如被渲染成语音/停止态），此时按 Enter 同样能提交。
+        #   安全前提：只有当输入框内容 == 期望发送的消息时才按 Enter，
+        #   否则可能把别人的内容误发出去。
+        try:
+            cur = (uia_get_value(edit, timeout=3.0) or "").strip()
+        except Exception:
+            cur = ""
+        if cur != CONFIG["message"].strip():
+            log("  找不到发送按钮且输入框内容非预期消息(%r)，放弃（不误发）" % cur[:24])
+            return False
+        log("  找不到发送按钮，改用 Enter 键发送")
+        try:
+            _wi.press_enter()
+            time.sleep(1.0)
+            for _ in range(10):
+                after = uia_get_value(edit, timeout=3.0)
+                if after is None or after.strip() != CONFIG["message"].strip():
+                    log("  Enter 发送成功")
+                    return True
+                time.sleep(0.5)
+            log("  Enter 发送后输入框仍有内容，可能未发出")
+            return False
+        except Exception as e:
+            log("  Enter 发送异常: %r" % (e,))
+            return False
     # ★ 真正点发送前的最后一道闸门：若此刻已暂停，清空输入框并放弃，
     #   保证「点了暂停就绝不会再把消息发出去」。
     if os.path.exists(CONFIG["pause_file"]):

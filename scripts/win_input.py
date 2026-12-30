@@ -113,6 +113,21 @@ def _send_key(vk, up=False):
     _user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
 
+def press_enter():
+    """
+    按下并松开 Enter（用于找不到「发送」按钮时提交消息）。
+    ChatGPT 输入框默认 Enter 发送、Shift+Enter 换行。
+    """
+    try:
+        VK_RETURN = 0x0D
+        _send_key(VK_RETURN, up=False)
+        time.sleep(0.05)
+        _send_key(VK_RETURN, up=True)
+        return True
+    except Exception:
+        return False
+
+
 def release_modifiers():
     """
     强制释放所有修饰键（Ctrl/Shift/Alt）。
