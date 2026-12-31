@@ -1099,18 +1099,68 @@ def is_conversation_full(nodes):
     return False
 
 
+def _seq_regex(prefix):
+    """把前缀模板转成正则：支持 {n} 占位（如「{n}- 阿瓦隆&中国战旗部署上线」）。"""
+    import re
+    if not prefix or "{n}" not in prefix:
+        return None
+    return re.compile(re.escape(prefix).replace(r"\{n\}", r"(\d+)"))
+
+
 def _current_seq(nodes, prefix=None):
-    """从侧边栏会话标题里解析当前最大序号（如 -6 => 6）"""
+    """从侧边栏会话标题里解析当前最大序号。
+
+    两种命名格式都支持：
+      - 尾部序号：前缀「【锦程帮】规划升学就业程序-」+ 序号 → ...-6
+      - 前置序号：前缀含 {n}，如「{n}- 阿瓦隆&中国战旗部署上线」→ 6- 阿瓦隆...
+    """
     import re
     if prefix is None:
         prefix = CONFIG.get("handoff_title_prefix", "").strip()
     seqs = []
+    pat = _seq_regex(prefix)
+    if pat is not None:
+        for ct, nm, cls, el in nodes:
+            if not nm:
+                continue
+            for m in pat.finditer(nm):
+                try:
+                    seqs.append(int(m.group(1)))
+                except Exception:
+                    pass
+        # 当前目标本身也算候选（新会话可能被 ChatGPT 自动改名，保证序号只增不减）
+        cur_tgt = (CONFIG.get("target_conversation") or "").strip()
+        if cur_tgt:
+            for m in pat.finditer(cur_tgt):
+                try:
+                    seqs.append(int(m.group(1)))
+                except Exception:
+                    pass
+        return max(seqs) if seqs else 0
     for ct, nm, cls, el in nodes:
         if not prefix or prefix in nm:
             m = re.search(r"-\s*(\d+)\s*$", nm.strip())
             if m:
                 seqs.append(int(m.group(1)))
     return max(seqs) if seqs else 0
+
+
+def _handoff_target_name(prefix, seq):
+    """由前缀 + 序号生成新会话标题。"""
+    if not prefix:
+        return ""
+    if "{n}" in prefix:
+        return prefix.replace("{n}", str(seq))
+    return "%s%d" % (prefix, seq)
+
+
+def _handoff_core_tokens(name):
+    """从会话标题里取核心词（用于交接宽限期认领 ChatGPT 自动生成的标题）。"""
+    import re
+    s = re.sub(r"^\s*\d+\s*[-－.、]\s*", "", (name or "").strip())
+    s = re.sub(r"[-－]\s*\d+\s*$", "", s).strip()
+    toks = [t for t in re.split(r"[&＆/|·\s【】\[\]（）()、，,]+", s) if len(t) >= 3]
+    return toks or ([s] if s else [])
 
 
 def create_next_session_in_project(win, nodes, project=None, prefix=None,
@@ -1153,7 +1203,7 @@ def create_next_session_in_project(win, nodes, project=None, prefix=None,
         return False, None
 
     seq = _current_seq(nodes, prefix) + 1
-    target_name = "%s%d" % (prefix, seq) if prefix else ""
+    target_name = _handoff_target_name(prefix, seq)
     log("%s会话已达上限：在原有项目 %r 内新建接续会话（目标 %s）"
         % (pfx, project, target_name or "自动命名"))
 
@@ -1199,6 +1249,9 @@ def create_next_session_in_project(win, nodes, project=None, prefix=None,
         st3 = analyze(scan_nodes(win))
         new_title = st3["conv_title"] or ""
         log("已在新会话发送交接消息：%r" % new_title[:60])
+        # 记录交接结果：目标切换到新会话（命名指令生效后标题即为 target_name）
+        CONFIG["_handoff_expected"] = target_name or new_title
+        CONFIG["_handoff_at"] = time.time()
         return True, new_title
     except Exception as e:
         log("新建接续会话异常: %r" % (e,))
@@ -1757,6 +1810,14 @@ def main():
                         win, full, _h_project, _h_prefix, _h_msg,
                         tag=(cur_key if multi else ""))
                     if ok:
+                        # 目标切到新会话，否则守卫会把窗口切回已满的旧会话
+                        exp = (CONFIG.get("_handoff_expected") or "").strip()
+                        if exp:
+                            if multi:
+                                cfg["target"] = exp
+                            else:
+                                CONFIG["target_conversation"] = exp
+                            log("交接完成，目标会话已切换为 %r" % exp)
                         # 重置状态，让看护锁定新会话继续推进
                         expected_title = None
                         title_votes = {}
@@ -1774,6 +1835,23 @@ def main():
         title = st["conv_title"]
         # 多会话时用当前槽自己的 target；单会话用全局配置
         target = (cfg["target"] if multi else CONFIG["target_conversation"]).strip()
+        if target and not (title and title_matches_target(title, target)):
+            # 交接宽限期（15 分钟）：新会话刚建好时 ChatGPT 常给临时标题/自动
+            # 摘要标题，只要标题含新会话核心词，就认领为新目标，
+            # 免得会话守卫把窗口切回已满的旧会话。
+            _ha = CONFIG.get("_handoff_at") or 0
+            if _ha and (time.time() - _ha) < 900 and title:
+                _toks = _handoff_core_tokens(target)
+                if any(tk in title for tk in _toks):
+                    log("[会话] 交接宽限期：认领新会话标题 %r（原目标 %r）"
+                        % (title, target))
+                    if multi:
+                        cfg["target"] = title
+                    else:
+                        CONFIG["target_conversation"] = title
+                    target = title
+                    CONFIG["_handoff_at"] = 0
+                    off_target_streak = 0
         if target:
             if not title or not title_matches_target(title, target):
                 off_target_streak += 1
