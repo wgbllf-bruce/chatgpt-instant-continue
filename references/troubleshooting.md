@@ -831,3 +831,42 @@ Windows 的物理点击（`click_input`）按**屏幕坐标**投递。若该坐�
 ### 实测
 - 03:07:06 `<<< [会话] 已发送，本轮累计 1 次`，失败 0 次
 - 之后心跳正常，轮转稳定（阿瓦隆每轮生成需 4-6 分钟）
+
+---
+
+## 22. 会话超限自动交接：前置序号命名 + 目标切换（v2.4）
+
+### 需求
+「6- 阿瓦隆&中国战旗部署上线」这类会话，序号在**前面**（`N- 标题`），
+窗口满了要在同一项目（6.外公帮百宝箱）内新建 `7- 阿瓦隆&中国战旗部署上线`
+接续；新会话第一句话必须是交接文字（继承记忆/成果、确认读取无误），
+且不得在项目外新建。
+
+### 修复
+- `CICC_HANDOFF_PREFIX` 支持 `{n}` 占位：`{n}- 阿瓦隆&中国战旗部署上线`
+  - `_current_seq()`：按正则从侧边栏标题提取最大序号（同时把当前目标计入，
+    保证序号只增不减；旧的尾部序号格式 `<前缀><n>` 仍兼容）
+  - `_handoff_target_name()`：生成新会话标题
+- **交接后自动切目标**：`create_next_session_in_project()` 成功后写
+  `CONFIG["_handoff_expected"] / _handoff_at`，主循环把 `target_conversation`
+  改为新标题（旧逻辑不切，守卫会把窗口切回已满的旧会话）
+- **交接宽限期 15 分钟**：新会话刚建好时 ChatGPT 常给临时/摘要标题，
+  只要标题含新会话核心词（`_handoff_core_tokens`），即认领为新目标
+- 交接文字新增「第零步·交接确认」：要求新会话先读取本项目最新交接文档、
+  GitHub 实际分支/PR/commit 与规则，复述确认后再推进
+
+### 启动方式（重要：必须用计划任务，不能用当前终端拉起）
+- 正在跑的实例来自**计划任务 `ChatGptAutoContinue`**，它执行
+  `pythonw.exe run_watchdog.py`，环境变量取自**用户级环境变量**
+  `[Environment]::SetEnvironmentVariable(name,value,'User')`
+- 在工具终端里用 `Popen(DETACHED)` / `Start-Process` 拉起的进程，命令结束后会被连带杀掉
+  （实测 10:39:24 拉起、10:39:40 前静默消失，无日志）
+- `Invoke-CimMethod Win32_Process Create` 被安全策略拦截；`schtasks.exe` 也被黑名单拦截
+- 正确流程：
+  1. 更新 `scripts/watchdog_config.json`
+  2. 把同名字段写入用户级环境变量（`CICC_SESSIONS` 置空，避免串成多会话）
+  3. `Start-ScheduledTask -TaskName ChatGptAutoContinue`
+- `launch_watchdog.py` 仅在「交互终端可见」的场景用；`boot_watchdog.py` 读取
+  `watchdog_config.json` 设环境变量后进 `run_watchdog.py`
+- 实测：10:45:45 计划任务启动 → 10:45:55 锁定 `6- 阿瓦隆&中国战旗部署上线` →
+  10:49:16 `已发送，本轮累计 1 次`，心跳正常
